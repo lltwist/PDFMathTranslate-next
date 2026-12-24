@@ -81,6 +81,7 @@ In the following table, we list all advanced options for reference:
 | `--non-formula-line-iou-threshold` | Set IoU threshold for identifying non-formula lines (0.0-1.0)                      | `pdf2zh_next example.pdf --non-formula-line-iou-threshold 0.85`                                                       |
 | `--figure-table-protection-threshold` | Set protection threshold for figures and tables (0.0-1.0). Lines within figures/tables will not be processed | `pdf2zh_next example.pdf --figure-table-protection-threshold 0.95`                                        |
 | `--skip-formula-offset-calculation` | Skip formula offset calculation during processing          | `pdf2zh_next example.pdf --skip-formula-offset-calculation`                                                           |
+| `--protect-annotations`         | Protect areas marked with PDF annotations (rectangle, redaction, highlight, underline, strikeout, squiggly, circle, polygon, ink) from translation | `pdf2zh_next example.pdf --protect-annotations`                                                      |
 
 
 ##### GUI Args

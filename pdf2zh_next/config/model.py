@@ -211,6 +211,10 @@ class PDFSettings(BaseModel):
         default=False,
         description="Skip formula offset calculation during processing",
     )
+    protect_annotations: bool = Field(
+        default=False,
+        description="Protect areas marked with PDF annotations (square, redact, highlight, underline, strikeout, squiggly, circle, polygon, ink) from translation",
+    )
 
 
 class SettingsModel(BaseModel):

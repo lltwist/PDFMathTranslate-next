@@ -625,6 +625,7 @@ def _build_translate_settings(
     max_pages_per_part = ui_inputs.get("max_pages_per_part")
     formular_font_pattern = ui_inputs.get("formular_font_pattern")
     formular_char_pattern = ui_inputs.get("formular_char_pattern")
+    protect_annotations = ui_inputs.get("protect_annotations")
     auto_enable_ocr_workaround = ui_inputs.get("auto_enable_ocr_workaround")
     only_include_translated_page = ui_inputs.get("only_include_translated_page")
 
@@ -815,6 +816,8 @@ def _build_translate_settings(
     if formular_char_pattern:
         translate_settings.pdf.formular_char_pattern = formular_char_pattern
 
+    translate_settings.pdf.protect_annotations = bool(protect_annotations)
+
     # Apply BabelDOC v0.5.1 new options
     translate_settings.pdf.no_merge_alternating_line_numbers = (
         not merge_alternating_line_numbers
@@ -951,7 +954,7 @@ def build_ui_inputs(*args):
             save_auto_extracted_glossary, enable_auto_term_extraction, primary_font_family, skip_clean,
             disable_rich_text_translate, enhance_compatibility, split_short_lines, short_line_split_factor,
             translate_table_text, skip_scanned_detection, max_pages_per_part, formular_font_pattern,
-            formular_char_pattern, ignore_cache, state, ocr_workaround, auto_enable_ocr_workaround,
+            formular_char_pattern, protect_annotations, ignore_cache, state, ocr_workaround, auto_enable_ocr_workaround,
             only_include_translated_page, merge_alternating_line_numbers, remove_non_formula_lines,
             non_formula_line_iou_threshold, figure_table_protection_threshold, skip_formula_offset_calculation,
             term_service, term_rate_limit_mode, term_rpm_input, term_concurrent_threads_input,
@@ -995,6 +998,7 @@ def build_ui_inputs(*args):
         "max_pages_per_part",
         "formular_font_pattern",
         "formular_char_pattern",
+        "protect_annotations",
         "ignore_cache",
         "state",
         "ocr_workaround",
@@ -3180,6 +3184,15 @@ with gr.Blocks(
                             placeholder="e.g., [∫∬∭∮∯∰∇∆]",
                         )
 
+                        protect_annotations = gr.Checkbox(
+                            label=_("Protect areas marked with PDF annotations"),
+                            info=_(
+                                "Areas marked in the PDF with rectangle, redaction, highlight, underline, strikeout or similar annotations are kept as original and not translated"
+                            ),
+                            value=settings.pdf.protect_annotations,
+                            interactive=True,
+                        )
+
                         ignore_cache = gr.Checkbox(
                             label=_("Ignore cache"),
                             value=settings.translation.ignore_cache,
@@ -3699,6 +3712,7 @@ with gr.Blocks(
             max_pages_per_part,
             formular_font_pattern,
             formular_char_pattern,
+            protect_annotations,
             ignore_cache,
             state,
             ocr_workaround,
@@ -3952,6 +3966,9 @@ with gr.Blocks(
                 )
                 updates.append(
                     gr.update(value=fresh_settings.pdf.formular_char_pattern or "")
+                )
+                updates.append(
+                    gr.update(value=fresh_settings.pdf.protect_annotations)
                 )
                 updates.append(gr.update(value=fresh_settings.translation.ignore_cache))
                 updates.append(state)  # state, keep unchanged
