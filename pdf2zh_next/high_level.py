@@ -579,6 +579,16 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
 
         table_model = RapidOCRModel()
 
+    import inspect
+
+    supports_protect_annotations = (
+        "protect_annotations" in inspect.signature(BabelDOCConfig.__init__).parameters
+    )
+    if settings.pdf.protect_annotations and not supports_protect_annotations:
+        raise ValueError(
+            "protect_annotations requires a BabelDOC build with protected annotation regions support"
+        )
+
     babeldoc_config = BabelDOCConfig(
         input_file=file,
         font=None,
@@ -627,7 +637,11 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         # Term extraction translator (can be different from main translator)
         term_extraction_translator=term_extraction_translator,
         term_pool_max_workers=settings.translation.term_pool_max_workers,
-        protect_annotations=settings.pdf.protect_annotations,
+        **(
+            {"protect_annotations": settings.pdf.protect_annotations}
+            if supports_protect_annotations
+            else {}
+        ),
     )
     return babeldoc_config
 

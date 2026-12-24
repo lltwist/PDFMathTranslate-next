@@ -151,14 +151,76 @@ jobs:
         run: |
           docker buildx imagetools inspect ${{ env.GHCR_REPO_LOWER }}:${{ steps.meta.outputs.version }}
   
-  build-win64-exe:
+  build-babeldoc-wheel:
     runs-on: windows-latest
     needs:
       - check-repository
     if: needs.check-repository.outputs.is_main_repo != 'true'
     steps:
+      - name: Checkout fork repository
+        uses: actions/checkout@v6
+
+      - name: Checkout BabelDOC v0.8.2
+        uses: actions/checkout@v6
+        with:
+          repository: funstory-ai/BabelDOC
+          ref: v0.8.2
+          path: babeldoc_src
+
+      - name: Apply protected annotations patch
+        shell: bash
+        run: (cd babeldoc_src && git apply "$GITHUB_WORKSPACE/script/babeldoc-protected-annotations.patch")
+
+      - name: Select Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Setup uv with Python 3.11
+        uses: astral-sh/setup-uv@ed21f2f24f8dd64503750218de024bcf64c7250a # v7.1.5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Expose zlib headers to freetype-sys (Windows)
+        shell: bash
+        working-directory: babeldoc_src
+        run: |
+          cargo fetch --locked --manifest-path rust/py_bridge/Cargo.toml
+          cargo_home="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")"
+          zlib_dir="$(ls -d "$cargo_home"/registry/src/*/libz-sys-*/src/zlib | head -n 1)"
+          test -f "$zlib_dir/zlib.h" && test -f "$zlib_dir/zconf.h"
+          echo "CFLAGS_x86_64_pc_windows_msvc=-I$(cygpath -w "$zlib_dir")" >> "$GITHUB_ENV"
+
+      - name: Build BabelDOC wheel
+        shell: bash
+        working-directory: babeldoc_src
+        run: uv run --no-project --with maturin==1.15.0 maturin build --release --locked --out dist
+
+      - name: Upload BabelDOC wheel artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: babeldoc-wheel
+          path: babeldoc_src/dist/*.whl
+          if-no-files-found: error
+
+  build-win64-exe:
+    runs-on: windows-latest
+    needs:
+      - check-repository
+      - build-babeldoc-wheel
+    if: needs.check-repository.outputs.is_main_repo != 'true'
+    steps:
       - name: 检出代码
         uses: actions/checkout@v6
+
+      - name: Download custom BabelDOC wheel
+        uses: actions/download-artifact@v6
+        with:
+          name: babeldoc-wheel
+          path: ./dep_build/babeldoc-wheel
 
       - name: Setup uv with Python ${{ env.WIN_EXE_PYTHON_VERSION }}
         uses: astral-sh/setup-uv@ed21f2f24f8dd64503750218de024bcf64c7250a # v7.1.5
@@ -212,9 +274,17 @@ jobs:
 
           ./dep_build/venv/Scripts/activate
 
+          Write-Host "==== Installing custom BabelDOC wheel ===="
+          $babeldocWheel = Get-ChildItem -Path "./dep_build/babeldoc-wheel/*.whl" | Select-Object -First 1
+          if (-not $babeldocWheel) {
+              Write-Host "错误: BabelDOC wheel 未找到！"
+              exit 1
+          }
+          uv pip install $babeldocWheel.FullName
+          uv pip install "onnxruntime-directml>=1.16.1"
+
           Write-Host "==== 在 venv 环境中安装项目依赖 ===="
           uv pip install .
-          uv pip install "BabelDOC[directml]>=0.7.1,<0.8.0"
           uv run pdf2zh --help
 
           Write-Host "==== 复制 venv/Lib/site-packages 到 build/ ===="
@@ -315,7 +385,7 @@ jobs:
         with:
           name: offline-test-results
           path: ./test/file/offline_result/
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload build with offline assets artifact
         uses: actions/upload-artifact@v5

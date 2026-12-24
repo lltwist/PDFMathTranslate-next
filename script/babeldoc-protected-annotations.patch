@@ -1,0 +1,241 @@
+diff --git a/babeldoc/format/pdf/high_level.py b/babeldoc/format/pdf/high_level.py
+index 2a64e21..64e3bdd 100644
+--- a/babeldoc/format/pdf/high_level.py
++++ b/babeldoc/format/pdf/high_level.py
+@@ -705,6 +705,17 @@ def do_translate(
+                                     )
+                                 )
+                                 part_config.input_file = part_temp_input_path
++                                part_config.protected_regions_by_page = {
++                                    page - split_point.start_page: boxes
++                                    for page, boxes in getattr(
++                                        translation_config,
++                                        "protected_regions_by_page",
++                                        {},
++                                    ).items()
++                                    if split_point.start_page
++                                    < page
++                                    <= split_point.end_page + 1
++                                }
+ 
+                                 temp_doc = Document()
+                                 for x in range(
+diff --git a/babeldoc/format/pdf/translation_config.py b/babeldoc/format/pdf/translation_config.py
+index 8331315..32619e2 100644
+--- a/babeldoc/format/pdf/translation_config.py
++++ b/babeldoc/format/pdf/translation_config.py
+@@ -186,6 +186,63 @@ class SharedContextCrossSplitPart:
+                 self.total_valid_text_token_count += token_count
+ 
+ 
++PROTECTED_ANNOTATION_TYPES = frozenset(
++    {
++        "Square",
++        "Redact",
++        "Highlight",
++        "Underline",
++        "StrikeOut",
++        "Squiggly",
++        "Circle",
++        "Polygon",
++        "Ink",
++    }
++)
++
++
++def extract_annotation_protected_regions(
++    pdf_path: str | Path,
++) -> list[dict]:
++    """Read protection rectangles from PDF annotations.
++
++    Coordinates use PyMuPDF page points with top-left origin and are relative
++    to the unrotated page view, matching the layout model coordinate space.
++    """
++
++    import pymupdf
++
++    regions: list[dict] = []
++    try:
++        with pymupdf.open(pdf_path) as doc:
++            for page_index in range(doc.page_count):
++                page = doc[page_index]
++                for annot in page.annots() or ():
++                    try:
++                        annot_type = annot.type[1] if annot.type else None
++                        if annot_type not in PROTECTED_ANNOTATION_TYPES:
++                            continue
++                        rect = annot.rect
++                        if rect.is_empty or rect.is_infinite:
++                            continue
++                        regions.append(
++                            {
++                                "page": page_index + 1,
++                                "bbox": [
++                                    float(rect.x0),
++                                    float(rect.y0),
++                                    float(rect.x1),
++                                    float(rect.y1),
++                                ],
++                            }
++                        )
++                    except Exception:
++                        continue
++    except Exception as e:
++        logger.warning(f"Failed to read protected annotation regions: {e}")
++    return regions
++
++
+ class TranslationConfig:
+     @staticmethod
+     def create_max_pages_per_part_split_strategy(max_pages_per_part: int):
+@@ -260,6 +317,8 @@ class TranslationConfig:
+         ocr_mode: Literal["auto", "on", "off"] | None = None,
+         remove_occluded_text: bool = True,
+         adaptive_ocr_mask: bool = True,
++        protect_annotations: bool = False,
++        protected_regions: list[dict] | None = None,
+     ):
+         if type(disable_parser_resource_limits) is not bool:
+             raise TypeError("disable_parser_resource_limits must be a bool")
+@@ -272,6 +331,26 @@ class TranslationConfig:
+                 f"Invalid ocr_mode: {ocr_mode!r}; expected 'auto', 'on', 'off', or None"
+             )
+         self.disable_parser_resource_limits = disable_parser_resource_limits
++        self.protect_annotations = protect_annotations
++        self.protected_regions = list(protected_regions or [])
++        if protect_annotations and input_file is not None:
++            self.protected_regions.extend(
++                extract_annotation_protected_regions(input_file)
++            )
++        self.protected_regions_by_page: dict[
++            int, list[tuple[float, float, float, float]]
++        ] = {}
++        for region in self.protected_regions:
++            try:
++                page_number = int(region["page"])
++                bbox = region["bbox"]
++                x0, y0, x1, y1 = (float(v) for v in bbox)
++            except Exception:
++                logger.warning(f"Ignoring invalid protected region: {region!r}")
++                continue
++            self.protected_regions_by_page.setdefault(page_number, []).append(
++                (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
++            )
+         self.ocr_mode = ocr_mode
+         self.remove_occluded_text = remove_occluded_text
+         self.adaptive_ocr_mask = adaptive_ocr_mask
+diff --git a/babeldoc/rust_layout_service.py b/babeldoc/rust_layout_service.py
+index 339785e..5a0658b 100644
+--- a/babeldoc/rust_layout_service.py
++++ b/babeldoc/rust_layout_service.py
+@@ -145,6 +145,30 @@ def project_result(page, layouts, pdf, index):
+     return index, mediabox, boxes
+ 
+ 
++def _inject_protected_region_boxes(layouts, rects):
++    """Add synthetic formula boxes for protected regions on one page."""
++    if not rects:
++        return
++    from babeldoc.docvision.base_doclayout import YoloBox
++
++    formula_name = "formula"
++    formula_cls = next(
++        (key for key, value in layouts.names.items() if value == formula_name),
++        None,
++    )
++    if formula_cls is None:
++        formula_cls = max(layouts.names.keys(), default=0) + 100
++        layouts.names[formula_cls] = formula_name
++    for x0, y0, x1, y1 in rects:
++        layouts.boxes.append(
++            YoloBox(
++                xyxy=np.array((x0, y0, x1, y1), dtype=np.float32),
++                conf=np.float32(1.0),
++                cls=formula_cls,
++            )
++        )
++
++
+ class LayoutService:
+     cleanup_methods = frozenset({"close", "close_process_pool"})
+ 
+@@ -193,6 +217,10 @@ class LayoutService:
+             return None
+         identity = self.identities.get(id(page))
+         index = identity[1] if identity is not None and identity[0]() is page else None
++        protected_rects = getattr(self.config, "protected_regions_by_page", {}).get(
++            page.page_number + 1, ()
++        )
++        _inject_protected_region_boxes(layouts, protected_rects)
+         result = project_result(page, layouts, self.pdf, index)
+         # Model backends retain their own page references when needed. Drop this
+         # service's copy after publication, without invalidating the identity map.
+diff --git a/rust/pipeline_stages/src/stages/styles_and_formulas.rs b/rust/pipeline_stages/src/stages/styles_and_formulas.rs
+index 75661ff..a4d6fe1 100644
+--- a/rust/pipeline_stages/src/stages/styles_and_formulas.rs
++++ b/rust/pipeline_stages/src/stages/styles_and_formulas.rs
+@@ -783,10 +783,17 @@ fn update_all(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
+     Ok(())
+ }
+ 
++fn box_center_inside_box(inner: &BoundingBox, outer: &BoundingBox) -> bool {
++    let cx = (inner.x + inner.x2) / 2.0;
++    let cy = (inner.y + inner.y2) / 2.0;
++    cx >= outer.x && cx <= outer.x2 && cy >= outer.y && cy <= outer.y2
++}
++
+ fn assign_elements(
+     paragraphs: &mut [LocalParagraph],
+     curves: &mut Vec<ParagraphFinderCurve>,
+     forms: &mut Vec<ParagraphFinderFormInstance>,
++    protected_layout_boxes: &[BoundingBox],
+ ) -> Result<(), StageError> {
+     let mut formula_locs: Vec<(usize, usize, BoundingBox, RenderScope)> = Vec::new();
+     for (p_idx, p) in paragraphs.iter().enumerate() {
+@@ -827,6 +834,26 @@ fn assign_elements(
+                     candidates.push((j, 2, score));
+                 }
+             }
++            if let Some(protected_box) =
++                protected_layout_boxes.iter().find(|pb| box_center_inside_box(&b, pb))
++            {
++                let mut nearest = None::<(usize, f64)>;
++                for (j, (_, _, fb, owner_scope)) in formula_locs.iter().enumerate() {
++                    if scope != *owner_scope {
++                        continue;
++                    }
++                    if !box_center_inside_box(fb, protected_box) {
++                        continue;
++                    }
++                    let distance = calculate_element_formula_distance(&b, fb);
++                    if nearest.is_none_or(|(_, best)| distance < best) {
++                        nearest = Some((j, distance));
++                    }
++                }
++                if let Some((j, _)) = nearest {
++                    candidates.push((j, 0, 10.0));
++                }
++            }
+             candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
+             if let Some((j, _, _)) = candidates.first() {
+                 let entry = assignments.entry(*j).or_insert_with(|| {
+@@ -1254,7 +1281,18 @@ pub fn process(
+         }
+         translatable(&mut local_paras)?;
+         update_all(&mut local_paras)?;
+-        assign_elements(&mut local_paras, &mut curves, &mut forms)?;
++        let protected_layout_boxes = pf_page
++            .layouts()
++            .iter()
++            .filter(|layout| layout.class_name() == "formula")
++            .map(|layout| *layout.bounding_box())
++            .collect::<Vec<_>>();
++        assign_elements(
++            &mut local_paras,
++            &mut curves,
++            &mut forms,
++            &protected_layout_boxes,
++        )?;
+         if config.remove_non_formula_lines {
+             remove_lines(pf_page.layouts(), &local_paras, &mut curves, config)?;
+         }
