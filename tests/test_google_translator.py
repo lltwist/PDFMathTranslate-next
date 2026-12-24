@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from unittest.mock import patch
 
 import pytest
@@ -155,3 +156,12 @@ def test_google_settings_validate_settings():
 
     with pytest.raises(ValueError, match="must start with http"):
         GoogleSettings(google_endpoint="example.com/translate").validate_settings()
+
+
+def test_google_formula_placeholder_survives_translation_markers():
+    translator = build_translator()
+    placeholder, pattern = translator.get_formular_placeholder(3)
+    assert placeholder == "⟦v3⟧"
+    assert re.fullmatch(pattern, placeholder)
+    assert re.fullmatch(pattern, "⟦ v3 ⟧")
+    assert not re.fullmatch(pattern, "{v3}")

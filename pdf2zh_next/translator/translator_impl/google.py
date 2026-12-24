@@ -55,6 +55,13 @@ class GoogleTranslator(BaseTranslator):
         wait=wait_exponential(multiplier=1, min=1, max=15),
         before_sleep=before_sleep_log(logger, logging.WARNING),
     )
+    def get_formular_placeholder(self, placeholder_id: int):
+        # Google Translate drops bare {vN} tokens, especially when they touch
+        # letters, but keeps tokens wrapped in mathematical brackets.
+        token = f"⟦v{placeholder_id}⟧"
+        pattern = f"⟦\\s*v\\s*{placeholder_id}\\s*⟧"
+        return token, pattern
+
     def do_translate(self, text, rate_limit_params: dict = None):
         text = text[:5000]  # google translate max length
         if self.use_official_api:
