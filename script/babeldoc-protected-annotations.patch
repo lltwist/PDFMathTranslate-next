@@ -1,5 +1,5 @@
 diff --git a/babeldoc/format/pdf/high_level.py b/babeldoc/format/pdf/high_level.py
-index 2a64e21..64e3bdd 100644
+index 2a64e21..e79eb66 100644
 --- a/babeldoc/format/pdf/high_level.py
 +++ b/babeldoc/format/pdf/high_level.py
 @@ -705,6 +705,17 @@ def do_translate(
@@ -20,6 +20,621 @@ index 2a64e21..64e3bdd 100644
  
                                  temp_doc = Document()
                                  for x in range(
+@@ -1057,15 +1068,22 @@ def _rust_writer_inputs(config, run_context, temp_pdf_path):
+             for font_id in run_context.font_family[group]
+         )
+     )
++    custom_metadata = getattr(run_context, "font_asset_metadata", {})
+     writer_assets = [
+         {
+             "id": font_id,
+             "metadata": {
+-                key: EMBEDDING_FONT_METADATA[font_id][key]
++                key: (
++                    custom_metadata[font_id][key]
++                    if font_id in custom_metadata
++                    and key in custom_metadata[font_id]
++                    else EMBEDDING_FONT_METADATA[font_id][key]
++                )
+                 for key in ("font_name", "ascent", "descent", "encoding_length")
+             },
+         }
+         for font_id in font_ids
++        if font_id in custom_metadata or font_id in EMBEDDING_FONT_METADATA
+     ]
+     writer_assets.append(
+         {
+@@ -1145,6 +1163,24 @@ def _do_translate_single(
+ 
+     mediabox_data = fix_media_box(doc_pdf2zh)
+ 
++    try:
++        from babeldoc.format.pdf.tounicode_repair import repair_broken_tounicode
++
++        repaired_fonts = repair_broken_tounicode(doc_pdf2zh)
++        if repaired_fonts:
++            logger.info(f"Repaired ToUnicode maps for {repaired_fonts} font(s)")
++    except Exception:
++        logger.exception("ToUnicode repair failed, continue with original maps")
++
++    try:
++        from babeldoc.format.pdf.inline_image_crop import crop_inline_mask_images
++
++        cropped_images = crop_inline_mask_images(doc_pdf2zh)
++        if cropped_images:
++            logger.info(f"Cropped {cropped_images} inline mask image(s) to visible bounds")
++    except Exception:
++        logger.exception("Inline mask image crop failed, continue with original images")
++
+     # for page in doc_pdf2zh:
+     #     page.insert_font(resfont, None)
+ 
+diff --git a/babeldoc/format/pdf/inline_image_crop.py b/babeldoc/format/pdf/inline_image_crop.py
+new file mode 100644
+index 0000000..3a9eb89
+--- /dev/null
++++ b/babeldoc/format/pdf/inline_image_crop.py
+@@ -0,0 +1,224 @@
++"""Crop inline mask images to their visible pixels.
++
++Some PDFs draw inline symbols (arrows over vectors, much-less-than signs, etc.)
++as a tiny uniform base image masked by a much larger soft mask.  The form
++bounding box then includes all the transparent padding, so the pipeline cannot
++attach the symbol to the surrounding formula and it stays at its original
++position when text is reflowed.
++
++Cropping is done by wrapping the image draw call in a `q ... re W n ... Q` block
++that samples only the mask's non-transparent sub-rectangle.  Rendering is
++unchanged, but the parsed form box becomes the visible glyph box.
++"""
++
++import logging
++import re
++
++import numpy as np
++import pymupdf
++
++logger = logging.getLogger(__name__)
++
++_WHITESPACE = b"\x00\t\n\x0c\r "
++_DELIMITERS = b"()<>[]{}/%"
++
++
++def _is_regular(byte: int) -> bool:
++    return byte not in _WHITESPACE and byte not in _DELIMITERS
++
++
++def _skip_ws_comments(data: bytes, pos: int) -> int:
++    n = len(data)
++    while pos < n:
++        c = data[pos]
++        if c in _WHITESPACE:
++            pos += 1
++        elif c == 0x25:  # % comment
++            nl = data.find(b"\n", pos)
++            pos = n if nl < 0 else nl + 1
++        else:
++            break
++    return pos
++
++
++def _skip_literal_string(data: bytes, pos: int) -> int:
++    n = len(data)
++    depth = 0
++    i = pos
++    while i < n:
++        c = data[i]
++        if c == 0x5C:  # backslash
++            i += 2
++            continue
++        if c == 0x28:  # (
++            depth += 1
++        elif c == 0x29:  # )
++            depth -= 1
++            if depth == 0:
++                return i + 1
++        i += 1
++    return n
++
++
++def _rewrite_content_stream(data: bytes, crops: dict[str, str]) -> tuple[bytes, int]:
++    # This scanner handles XObject calls, not binary inline image data.
++    if re.search(rb"(?:^|\s)BI\s", data):
++        return data, 0
++    # crops[name] is "x y width height" in image unit-square coordinates.
++    # The path is clipped in the image's unit space right before `Do`; the
++    # parser intersects the form box with the active clip bbox.
++    out = bytearray()
++    changed = 0
++    i = 0
++    n = len(data)
++    while i < n:
++        c = data[i]
++        if c == 0x25:  # comment
++            end = data.find(b"\n", i)
++            end = n if end < 0 else end + 1
++            out.extend(data[i:end])
++            i = end
++            continue
++        if c == 0x28:  # literal string
++            end = _skip_literal_string(data, i)
++            out.extend(data[i:end])
++            i = end
++            continue
++        if c == 0x3C and not (i + 1 < n and data[i + 1] == 0x3C):  # hex string
++            end = data.find(b">", i + 1)
++            end = n if end < 0 else end + 1
++            out.extend(data[i:end])
++            i = end
++            continue
++        if c == 0x2F:  # name
++            j = i + 1
++            while j < n and _is_regular(data[j]):
++                j += 1
++            raw_name = data[i + 1 : j]
++            name = raw_name.decode("latin1")
++            k = _skip_ws_comments(data, j)
++            if k < n and data[k] == 0x2F:
++                out.extend(data[i:j])
++                i = j
++                continue
++            op_end = k
++            while op_end < n and _is_regular(data[op_end]):
++                op_end += 1
++            if data[k:op_end] == b"Do" and name in crops:
++                rect = crops[name]
++                out.extend(b"q ")
++                out.extend(rect.encode("ascii"))
++                out.extend(b" re W n /")
++                out.extend(raw_name)
++                out.extend(b" Do Q")
++                changed += 1
++                i = op_end
++                continue
++            out.extend(data[i:j])
++            i = j
++            continue
++        out.append(c)
++        i += 1
++    return bytes(out), changed
++
++
++def _uniform_base_image(doc, xref: int) -> bool:
++    try:
++        pix = pymupdf.Pixmap(doc, xref)
++    except Exception:
++        return False
++    if pix.width * pix.height > 64:
++        return False
++    samples = pix.samples
++    return len(samples) > 0 and samples.count(samples[0]) == len(samples)
++
++
++def _crop_matrix_for_mask(doc, smask: int) -> str | None:
++    try:
++        mask = pymupdf.Pixmap(doc, smask)
++    except Exception:
++        return None
++    if mask.n > 1:
++        try:
++            mask = pymupdf.Pixmap(pymupdf.csGRAY, mask)
++        except Exception:
++            return None
++    w, h = mask.width, mask.height
++    if w <= 0 or h <= 0:
++        return None
++    arr = np.frombuffer(mask.samples, dtype=np.uint8).reshape(h, w)
++    ink = arr > 0
++    if not ink.any() or ink.all():
++        return None
++    ys, xs = np.where(ink)
++    x0, x1 = int(xs.min()), int(xs.max()) + 1
++    y0, y1 = int(ys.min()), int(ys.max()) + 1
++    u0 = x0 / w
++    u1 = x1 / w
++    # PDF images map the first sample row to the top of the unit square.
++    v0 = 1.0 - y1 / h
++    v1 = 1.0 - y0 / h
++    if u1 <= u0 or v1 <= v0:
++        return None
++    return f"{u0:.6f} {v0:.6f} {u1 - u0:.6f} {v1 - v0:.6f}"
++
++
++def crop_inline_mask_images(doc, verbose: bool = False) -> int:
++    """Rewrite page content to crop tiny uniform mask images to their ink."""
++    total = 0
++    processed_forms = set()
++    for page in doc:
++        try:
++            images = page.get_images(full=True)
++        except Exception:
++            continue
++        # The final field identifies the resource owner (0 = this page).
++        # /Im1 in a Form XObject need not refer to the page's /Im1.
++        by_owner: dict[int, dict[str, str]] = {}
++        for im in images:
++            xref, smask, width, height, name, owner = (
++                im[0],
++                im[1],
++                im[2],
++                im[3],
++                im[7],
++                im[9],
++            )
++            if not smask or not name or width * height > 64 or owner in processed_forms:
++                continue
++            if isinstance(name, bytes):
++                name = name.decode("latin1")
++            if not _uniform_base_image(doc, xref):
++                continue
++            rect = _crop_matrix_for_mask(doc, smask)
++            if rect is not None:
++                by_owner.setdefault(owner, {})[name] = rect
++        for owner, crops in by_owner.items():
++            if owner:
++                # Only edit self-contained forms. Inherited resources may
++                # resolve the same name differently on a different page.
++                if doc.xref_get_key(owner, "Resources/XObject")[0] == "null":
++                    continue
++                data = doc.xref_stream(owner)
++                processed_forms.add(owner)
++            else:
++                data = page.read_contents()
++            if not data:
++                continue
++            new_data, changed = _rewrite_content_stream(data, crops)
++            if not changed:
++                continue
++            if owner:
++                doc.update_stream(owner, new_data)
++            else:
++                # A page content stream can be shared across resource scopes.
++                new_xref = doc.get_new_xref()
++                doc.update_object(new_xref, "<<>>")
++                doc.update_stream(new_xref, new_data)
++                page.set_contents(new_xref)
++            total += changed
++            if verbose:
++                logger.info(
++                    "Cropped %d mask image(s) on page %d", changed, page.number + 1
++                )
++    return total
+diff --git a/babeldoc/format/pdf/tounicode_repair.py b/babeldoc/format/pdf/tounicode_repair.py
+new file mode 100644
+index 0000000..f9f864f
+--- /dev/null
++++ b/babeldoc/format/pdf/tounicode_repair.py
+@@ -0,0 +1,330 @@
++import io
++import logging
++import re
++
++logger = logging.getLogger(__name__)
++
++
++def _ttfont(data):
++    from fontTools.ttLib import TTFont
++
++    return TTFont(io.BytesIO(data))
++
++
++def norm_base(name):
++    name = name.lstrip("/")
++    name = name.split("+")[-1]
++    for suf in ("-Identity-H", "-Identity-V"):
++        if name.endswith(suf):
++            name = name[: -len(suf)]
++    name = name.split(",")[0]
++    name = name.split("-")[0]
++    return name.strip().lower()
++
++
++def resolve_font_file(doc, xref):
++    keys = doc.xref_get_keys(xref)
++    desc_keys = []
++    if "DescendantFonts" in keys:
++        df = doc.xref_get_key(xref, "DescendantFonts")
++        if df[0] == "array":
++            nums = [int(x) for x in re.findall(r"(\d+) 0 R", df[1])]
++            for dx in nums:
++                fd = doc.xref_get_key(dx, "FontDescriptor")
++                if fd[0] == "xref":
++                    desc_keys.append(int(re.search(r"(\d+) 0 R", fd[1]).group(1)))
++    if not desc_keys:
++        fd = doc.xref_get_key(xref, "FontDescriptor")
++        if fd[0] == "xref":
++            desc_keys.append(int(re.search(r"(\d+) 0 R", fd[1]).group(1)))
++    for dex in desc_keys:
++        for k in ("FontFile2", "FontFile3", "FontFile"):
++            v = doc.xref_get_key(dex, k)
++            if v[0] == "xref":
++                fx = int(re.search(r"(\d+) 0 R", v[1]).group(1))
++                try:
++                    data = doc.xref_stream(fx)
++                    if data:
++                        return data
++                except Exception:
++                    pass
++    return None
++
++
++def ref_glyph_unicode_map(ft):
++    unis = {}
++    try:
++        if "cmap" not in ft:
++            return unis
++        names = ft.getGlyphOrder()
++        # 1) Prefer Mac Roman / platform 1 ASCII mappings for fonts with PUA names
++        for t in ft["cmap"].tables:
++            if t.platformID == 1:
++                for cp, gname in t.cmap.items():
++                    if 0x20 <= cp <= 0x7E:
++                        unis.setdefault(gname, chr(cp))
++        # 2) Unicode cmaps with non-PUA codepoints
++        for t in ft["cmap"].tables:
++            if t.platformID in (0, 3):
++                for cp, gname in t.cmap.items():
++                    if cp < 0xE000 or cp > 0xF8FF:
++                        try:
++                            ch = chr(cp)
++                            if ch.strip() == "" or ch.isspace():
++                                ch = " "
++                            unis.setdefault(gname, ch)
++                        except Exception:
++                            pass
++        # 3) uniXXXX glyph names with non-PUA hex
++        for gname in names:
++            if gname in unis:
++                continue
++            m = re.fullmatch(r"uni([0-9A-Fa-f]{4})", gname)
++            if m:
++                cp = int(m.group(1), 16)
++                if not (0xE000 <= cp <= 0xF8FF):
++                    unis[gname] = chr(cp)
++    except Exception:
++        pass
++    return unis
++
++
++def glyph_sig(glyf, gname):
++    try:
++        gl = glyf[gname]
++        nc = getattr(gl, "numberOfContours", 0)
++        if (
++            nc is None
++            or nc <= 0
++            or "coordinates" not in gl.__dict__
++            and not hasattr(gl, "coordinates")
++        ):
++            return None
++        coords = tuple(map(tuple, gl.coordinates))
++        ends = tuple(gl.endPtsOfContours)
++        return (nc, coords, ends)
++    except Exception:
++        return None
++
++
++def build_ref_sig_maps(doc, fonts):
++    sig2uni_by_family = {}
++    for xref, base, _is_type0 in fonts:
++        data = resolve_font_file(doc, xref)
++        if not data:
++            continue
++        try:
++            ft = _ttfont(data)
++        except Exception:
++            continue
++        if "glyf" not in ft or "cmap" not in ft:
++            continue
++        unis = ref_glyph_unicode_map(ft)
++        if not unis:
++            continue
++        family = norm_base(base)
++        sig2uni = sig2uni_by_family.setdefault(family, {})
++        glyf = ft["glyf"]
++        for gname in ft.getGlyphOrder():
++            u = unis.get(gname)
++            if not u:
++                continue
++            sig = glyph_sig(glyf, gname)
++            if sig:
++                # Matching outlines with conflicting text are ambiguous.
++                if sig2uni.setdefault(sig, u) != u:
++                    sig2uni[sig] = None
++    return sig2uni_by_family
++
++
++def parse_to_unicode(data):
++    """Decode a complete two-byte Identity CMap, or decline to rewrite it."""
++    text = re.sub(r"%[^\r\n]*", "", data.decode("latin1"))
++    if re.search(r"usecmap|begin(?:cid|notdef)", text):
++        return None
++    blocks = re.findall(r"(\d+)\s+begin(bfchar|bfrange)\b(.*?)end\2\b", text, re.S)
++    if len(blocks) != len(re.findall(r"\bbeginbf(?:char|range)\b", text)):
++        return None
++    result = {}
++    hex_value = r"<([a-fA-F0-9]+)>"
++    try:
++        for count, kind, body in blocks:
++            tokens = re.findall(r"<[a-fA-F0-9]+>|\[|\]", body)
++            if re.sub(r"\s+", "", body) != "".join(tokens):
++                return None
++            it = iter(tokens)
++
++            def source(it):
++                token = next(it)
++                if not re.fullmatch(r"<[0-9a-fA-F]{4}>", token):
++                    raise ValueError
++                return int(token[1:-1], 16)
++
++            def destination(token):
++                if not re.fullmatch(hex_value, token):
++                    raise ValueError
++                return bytes.fromhex(token[1:-1])
++
++            for _ in range(int(count)):
++                lo = source(it)
++                hi = source(it) if kind == "bfrange" else lo
++                if hi < lo or len(result) + hi - lo + 1 > 65536:
++                    return None
++                first = next(it)
++                array = first == "[" and kind == "bfrange"
++                if not array:
++                    raw = destination(first)
++                    start = int.from_bytes(raw, "big")
++                for code in range(lo, hi + 1):
++                    if code in result:
++                        return None
++                    value = (
++                        destination(next(it))
++                        if array
++                        else (start + code - lo).to_bytes(len(raw), "big")
++                    )
++                    result[code] = value.decode("utf-16-be")
++                if array and next(it) != "]":
++                    return None
++            if next(it, None) is not None:
++                return None
++    except (ValueError, OverflowError, StopIteration):
++        return None
++    return result
++
++
++def build_cmap(m):
++    lines = [
++        "/CIDInit /ProcSet findresource begin",
++        "12 dict begin",
++        "begincmap",
++        "/CMapType 2 def",
++        "/CMapName /RepairedToUnicode def",
++        "1 begincodespacerange",
++        "<0000><ffff>",
++        "endcodespacerange",
++    ]
++    items = sorted((k, v) for k, v in m.items() if 0 <= k <= 0xFFFF and v)
++    for i in range(0, len(items), 100):
++        chunk = items[i : i + 100]
++        lines.append(f"{len(chunk)} beginbfchar")
++        for code, ch in chunk:
++            dest = ch.encode("utf-16-be").hex().upper()
++            if len(dest) < 4:
++                dest = dest.rjust(4, "0")
++            lines.append(f"<{code:04X}><{dest}>")
++        lines.append("endbfchar")
++    lines += [
++        "endcmap",
++        "CMapName currentdict /CMap defineresource pop",
++        "end",
++        "end",
++        "",
++    ]
++    return "\n".join(lines).encode("latin1")
++
++
++def repair_broken_tounicode(doc, *, verbose: bool = False):
++    # collect fonts
++    fonts = {}
++    for pno in range(doc.page_count):
++        for f in doc.get_page_fonts(pno, full=True):
++            xref = f[0]
++            name = f[3] or ""
++            fonts[xref] = (name, f[2])
++    # Only use a separate, simple TrueType font as a reference. A Type0
++    # font's own cmap is not evidence that its PDF mapping is incorrect.
++    candidates = {norm_base(name) for name, kind in fonts.values() if kind == "Type0"}
++    ref_sig_maps = build_ref_sig_maps(
++        doc,
++        [
++            (x, n, False)
++            for x, (n, t) in fonts.items()
++            if x and t == "TrueType" and norm_base(n) in candidates
++        ],
++    )
++    changed_total = 0
++    for xref, (base, kind) in fonts.items():
++        ref_sig = ref_sig_maps.get(norm_base(base))
++        if not xref or kind != "Type0" or not ref_sig:
++            continue
++        enc = doc.xref_get_key(xref, "Encoding")[1]
++        if enc not in ("/Identity-H", "/Identity-V"):
++            continue
++        # Identity-H/V maps codes to CIDs. The descendant separately maps
++        # CIDs to glyphs. Never treat a custom CIDToGIDMap as identity.
++        descendant = re.fullmatch(
++            r"\[\s*(\d+) 0 R\s*\]", doc.xref_get_key(xref, "DescendantFonts")[1]
++        )
++        if not descendant:
++            continue
++        cid_font = int(descendant[1])
++        if doc.xref_get_key(cid_font, "Subtype")[1] != "/CIDFontType2":
++            continue
++        if doc.xref_get_key(cid_font, "CIDToGIDMap")[1] not in ("null", "/Identity"):
++            continue
++        tu = doc.xref_get_key(xref, "ToUnicode")
++        if tu[0] != "xref":
++            continue
++        tu_xref = int(tu[1].split()[0])
++        if doc.xref_get_key(tu_xref, "UseCMap")[0] != "null":
++            continue
++        data = resolve_font_file(doc, xref)
++        if not data:
++            continue
++        try:
++            ft = _ttfont(data)
++        except Exception:
++            continue
++        if "glyf" not in ft or "cmap" in ft:
++            continue
++        old = parse_to_unicode(doc.xref_stream(tu_xref))
++        if not old:
++            continue
++        glyf = ft["glyf"]
++        order = ft.getGlyphOrder()
++        matches = {}
++        for gid, name in enumerate(order[1:], 1):
++            u = ref_sig.get(glyph_sig(glyf, name))
++            if u and u.isascii() and u.isalpha():
++                matches[gid] = u
++        # A sparse map alone is normal. Require corroborating outlines,
++        # several omitted letters and an actual punctuation/letter conflict.
++        missing = {gid: u for gid, u in matches.items() if gid not in old}
++        conflicts = {
++            gid: u for gid, u in matches.items() if old.get(gid) in ("‘", "’", "“", "”")
++        }
++        agreed = sum(old.get(gid) == u for gid, u in matches.items())
++        if agreed < 8 or len(missing) < 3 or not conflicts:
++            continue
++        new = old | missing | conflicts
++        # Preserve apostrophes on the damaged Calibri subset. Never replace
++        # a mapped character just because it has a narrow, raised outline.
++        units = ft["head"].unitsPerEm
++        for gid, name in enumerate(order[1:], 1):
++            if gid in new:
++                continue
++            gl = glyf[name]
++            if (
++                gl.numberOfContours == 1
++                and gl.xMax - gl.xMin < units * 0.22
++                and gl.yMin > units * 0.35
++                and gl.yMax <= units * 0.75
++                and gl.yMax - gl.yMin < units * 0.4
++            ):
++                new[gid] = "’"
++        # A ToUnicode stream may be shared by unrelated font resources.
++        cmap = build_cmap(new)
++        new_xref = doc.get_new_xref()
++        doc.update_object(new_xref, "<<>>")
++        doc.update_stream(new_xref, cmap)
++        doc.xref_set_key(xref, "ToUnicode", f"{new_xref} 0 R")
++        changed_total += 1
++        if verbose:
++            logger.info(
++                "Repaired %s: %d added, %d corrected",
++                base,
++                len(new) - len(old),
++                len(conflicts),
++            )
++    return changed_total
 diff --git a/babeldoc/format/pdf/translation_config.py b/babeldoc/format/pdf/translation_config.py
 index 8331315..32619e2 100644
 --- a/babeldoc/format/pdf/translation_config.py
@@ -170,11 +785,952 @@ index 339785e..5a0658b 100644
          result = project_result(page, layouts, self.pdf, index)
          # Model backends retain their own page references when needed. Drop this
          # service's copy after publication, without invalidating the identity map.
+diff --git a/babeldoc/rust_run_context.py b/babeldoc/rust_run_context.py
+index d53b240..2271c10 100644
+--- a/babeldoc/rust_run_context.py
++++ b/babeldoc/rust_run_context.py
+@@ -74,14 +74,35 @@ def _font_assets(config):
+             path, metadata = assets.get_font_and_metadata(font_id)
+             paths[font_id] = str(path)
+             sha3_checksums[font_id] = metadata["sha3_256"]
+-    return family, paths, sha3_checksums
++    from babeldoc.assets.calibri_fonts import resolve_calibri_like_fonts, resolve_times_fonts
++
++    custom_metadata = {}
++    for resolve in (resolve_times_fonts, resolve_calibri_like_fonts):
++        try:
++            custom = resolve()
++        except Exception:
++            continue
++        if custom is None:
++            continue
++        normal_ids, script_ids, custom_paths, custom_sha3, metadata = custom
++        custom_metadata.update(metadata)
++        family = {key: list(value) for key, value in family.items()}
++        family["normal"] = [
++            font_id for font_id in normal_ids if font_id not in family["normal"]
++        ] + family["normal"]
++        family["script"] = [
++            font_id for font_id in script_ids if font_id not in family["script"]
++        ] + family["script"]
++        paths.update(custom_paths)
++        sha3_checksums.update(custom_sha3)
++    return family, paths, sha3_checksums, custom_metadata
+ 
+ 
+ def create_document_run_context(config):
+     """Create the shared Rust state after metadata checks, never at config init."""
+     from babeldoc import _rust_il
+ 
+-    family, paths, sha3_checksums = _font_assets(config)
++    family, paths, sha3_checksums, custom_metadata = _font_assets(config)
+     font_mapper, font_source_styles = _rust_il.font_mapper_handle_with_source_styles(
+         json.dumps(family),
+         json.dumps(paths),
+@@ -104,6 +125,7 @@ def create_document_run_context(config):
+     run_context.font_source_styles = font_source_styles
+     run_context.font_family = family
+     run_context.font_paths = paths
++    run_context.font_asset_metadata = custom_metadata
+     return run_context
+ 
+ 
+diff --git a/babeldoc/rust_translation_service.py b/babeldoc/rust_translation_service.py
+index b2cfb38..e8c1b03 100644
+--- a/babeldoc/rust_translation_service.py
++++ b/babeldoc/rust_translation_service.py
+@@ -42,6 +42,10 @@ class RustTranslatorService:
+         except NotImplementedError:
+             return False
+ 
++    def supports_rich_text(self) -> bool:
++        """Whether the translator preserves rich-text style placeholders."""
++        return bool(getattr(self.translator, "supports_rich_text_translate", False))
++
+     def probe_llm_only(self) -> bool:
+         """The LLM-only constructor converts NotImplemented into ValueError."""
+         try:
+diff --git a/pyproject.toml b/pyproject.toml
+index b6e1877..525ad80 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -38,6 +38,7 @@ dependencies = [
+     "pydantic>=2.10.6",
+     "tenacity>=9.0.0",
+     "scikit-image>=0.25.2",
++    "fonttools>=4.0",
+     "freetype-py>=2.5.1",
+     "tiktoken>=0.9.0",
+     "opencv-python-headless>=4.10.0.84",
+diff --git a/rust/font_core/src/lib.rs b/rust/font_core/src/lib.rs
+index f2689ef..15eb184 100644
+--- a/rust/font_core/src/lib.rs
++++ b/rust/font_core/src/lib.rs
+@@ -152,7 +152,33 @@ impl FontFace {
+     /// These are deliberately separate from the mapper's selection traits.
+     pub fn pdf_font_flags(&self) -> Result<PdfFontFlags, FontError> {
+         let digest = self.sha3_digest.get_or_init(|| sha3_256(&self.data));
+-        pdf_font_flags::lookup(&sha3_hex(digest))
++        let sha = sha3_hex(digest);
++        match pdf_font_flags::lookup(&sha) {
++            Ok(flags) => Ok(flags),
++            Err(FontError::UnprofiledPdfFlags(_)) => {
++                // Custom/local fonts (for example Calibri or Carlito) are not
++                // in the bundled profile table. Derive PDF-style flags from
++                // the font id and parsed traits instead.
++                let lower = self.id.to_ascii_lowercase();
++                let sans = lower.contains("sans")
++                    || lower.contains("calibri")
++                    || lower.contains("carlito")
++                    || lower.contains("arial")
++                    || lower.contains("helvetica");
++                let serif = !sans
++                    && (lower.contains("serif")
++                        || lower.contains("times")
++                        || lower.contains("georgia")
++                        || lower.contains("cambria"));
++                Ok(PdfFontFlags {
++                    bold: self.traits.bold,
++                    italic: self.traits.italic,
++                    monospace: self.traits.monospaced,
++                    serif,
++                })
++            }
++            Err(error) => Err(error),
++        }
+     }
+     /// Immutable data for the Type0 / Identity-H PDF writer. Ownership and
+     /// mapper lifetime remain with the caller of the writer.
+diff --git a/rust/parser_core/src/fonts.rs b/rust/parser_core/src/fonts.rs
+index 5259373..f2564b0 100644
+--- a/rust/parser_core/src/fonts.rs
++++ b/rust/parser_core/src/fonts.rs
+@@ -901,7 +901,18 @@ impl FontBackend {
+             }
+         }
+         if let Some(program) = out.embedded_font.as_deref() {
+-            if let Ok((style, glyph_boxes)) = freetype_details(program, "", false) {
++            if let Ok((mut style, glyph_boxes)) = freetype_details(program, "", false, &font_name) {
++                // Embedded Type 1 subsets often have no usable OS/2 family class.
++                if matches!(subtype.as_str(), "Type1" | "MMType1") {
++                    let flags = integer(doc, descriptor.get(b"Flags").ok(), 0).unwrap_or(0);
++                    if flags & 32 != 0 && serif_from_font_name(&font_name).is_none() {
++                        style.serif = flags & 2 != 0;
++                    }
++                    let suffix = font_name.rsplit_once('.')
++                        .and_then(|(_, tail)| tail.split('+').next()).unwrap_or("");
++                    style.italic |= flags & 64 != 0 || matches!(suffix, "I" | "BI");
++                    style.bold |= flags & 0x40000 != 0 || matches!(suffix, "B" | "BI");
++                }
+                 out.monospace = Some(style.mono);
+                 out.style = Some(style);
+                 out.projection_bboxes = glyph_boxes;
+@@ -2030,10 +2041,84 @@ fn glyph_bbox(face: &freetype::Face, gid: u32, scale: f64) -> [f64; 4] {
+     ]
+ }
+ 
++fn serif_from_font_name(name: &str) -> Option<bool> {
++    let lower = name.to_ascii_lowercase();
++    let base = lower.rsplit('+').next().unwrap_or(&lower);
++    const SANS_HINTS: &[&str] = &[
++        "sans",
++        "arial",
++        "calibri",
++        "helvetica",
++        "verdana",
++        "tahoma",
++        "segoe",
++        "trebuchet",
++        "candara",
++        "corbel",
++        "consolas",
++        "aptos",
++        "bahnschrift",
++        "franklin",
++        "gill",
++        "myriad",
++        "roboto",
++        "lato",
++        "montserrat",
++        "ubuntu",
++        "lucida",
++        "geneva",
++        "gothic",
++        "heiti",
++        "simhei",
++        "yahei",
++        "pingfang",
++        "hiragino",
++        "meiryo",
++    ];
++    const SERIF_HINTS: &[&str] = &[
++        "serif",
++        "times",
++        "georgia",
++        "cambria",
++        "garamond",
++        "palatino",
++        "minion",
++        "stix",
++        "libertinus",
++        "baskerville",
++        "didot",
++        "bodoni",
++        "caslon",
++        "century",
++        "constantia",
++        "crimson",
++        "lora",
++        "merriweather",
++        "playfair",
++        "roman",
++        "songti",
++        "simsun",
++        "fangsong",
++        "kaiti",
++        "newcm",
++        "lmroman",
++        "computer modern",
++        "cmr",
++    ];
++    if SANS_HINTS.iter().any(|hint| base.contains(hint)) || base.ends_with(" inter") {
++        return Some(false);
++    }
++    if SERIF_HINTS.iter().any(|hint| base.contains(hint)) {
++        return Some(true);
++    }
++    None
++}
++
+ fn freetype_details(
+     bytes: &[u8],
+     requested_name: &str,
+     need_boxes: bool,
++    pdf_font_name: &str,
+ ) -> Result<(FontStyleFlags, Vec<[f64; 4]>), FontError> {
+     let lib = freetype::Library::init().map_err(|e| FontError::FreeType(e.to_string()))?;
+     let mut face = lib
+@@ -2079,10 +2164,15 @@ fn freetype_details(
+         never_embed: false,
+         has_opentype: false,
+     };
++    let mut classified_by_os2 = false;
+     if face.is_sfnt() {
+         // OS/2 sFamilyClass == 8 (sans-serif) maps to MuPDF's non-serif flag.
+         if let Some(os2) = freetype::tt_os2::TrueTypeOS2Table::from_face(&mut face) {
+-            flags.serif = os2.s_family_class() & 0x0800 == 0;
++            let family_class = os2.s_family_class();
++            if family_class != 0 {
++                flags.serif = family_class & 0x0800 == 0;
++                classified_by_os2 = true;
++            }
+             if os2.fs_type() & (0x0002 | 0x0200) != 0 {
+                 flags.never_embed = true;
+                 flags.embed = false;
+@@ -2105,6 +2195,14 @@ fn freetype_details(
+             }
+         }
+     }
++    if !classified_by_os2 {
++        if let Some(serif) = serif_from_font_name(pdf_font_name)
++            .or_else(|| serif_from_font_name(requested_name))
++            .or_else(|| serif_from_font_name(&chosen_name))
++        {
++            flags.serif = serif;
++        }
++    }
+     if !flags.bold {
+         flags.bold = chosen_name.contains("Semibold") || chosen_name.contains("Bold");
+     }
+diff --git a/rust/parser_core/src/lib.rs b/rust/parser_core/src/lib.rs
+index 151615c..252f40a 100644
+--- a/rust/parser_core/src/lib.rs
++++ b/rust/parser_core/src/lib.rs
+@@ -1728,6 +1728,7 @@ impl Parser {
+                                 clip_id,
+                                 state.text_clip.as_deref().cloned(),
+                                 None,
++                                state.clip_bbox,
+                             )?;
+                             self.ocr_tracker.record_image(
+                                 state.ctm,
+@@ -1791,6 +1792,7 @@ impl Parser {
+                                     clip_id,
+                                     None,
+                                     Some(ir::XobjId(child_id as u32)),
++                                    None,
+                                 )?;
+                                 let combined = mul(matrix, state.ctm);
+                                 let b = bounds(
+diff --git a/rust/parser_core/src/projection.rs b/rust/parser_core/src/projection.rs
+index 049df38..b1a71be 100644
+--- a/rust/parser_core/src/projection.rs
++++ b/rust/parser_core/src/projection.rs
+@@ -946,9 +946,10 @@ impl Parser {
+         clip_id: Option<ir::ClipId>,
+         text_clip: Option<ir::TextClip>,
+         target_xobj_id: Option<ir::XobjId>,
++        clip_bbox: Option<[f64; 4]>,
+     ) -> Result<()> {
+         let combined = mul(matrix, ctm);
+-        let b = bounds(
++        let mut b = bounds(
+             [
+                 [bbox[0], bbox[1]],
+                 [bbox[0] + bbox[2], bbox[1]],
+@@ -958,6 +959,17 @@ impl Parser {
+             .into_iter()
+             .map(|p| pt(combined, p)),
+         );
++        if let Some(cb) = clip_bbox {
++            let clipped = [
++                b[0].max(cb[0]),
++                b[1].max(cb[1]),
++                b[2].min(cb[2]),
++                b[3].min(cb[3]),
++            ];
++            if clipped[2] > clipped[0] && clipped[3] > clipped[1] {
++                b = clipped;
++            }
++        }
+         let gs = self.graphic(snap, Some(ctm));
+         let order = self.order();
+         self.forms.push(ir::ParserFormInstance::new(
+diff --git a/rust/pipeline_stages/src/stages/paragraph_finder.rs b/rust/pipeline_stages/src/stages/paragraph_finder.rs
+index 94771d5..96de94a 100644
+--- a/rust/pipeline_stages/src/stages/paragraph_finder.rs
++++ b/rust/pipeline_stages/src/stages/paragraph_finder.rs
+@@ -249,6 +249,62 @@ impl WorkingParagraph {
+             }
+             separators.sort_by(|a, b| b.total_cmp(a));
+         }
++        // Vertical projection gaps miss line breaks when tall glyphs
++        // (superscripts, inline math) make neighbouring line boxes overlap.
++        // Cluster character y-centres as well and split large gaps between
++        // clusters with at least two characters on each side.
++        if bounds.len() >= 4 {
++            let mut heights: Vec<f64> = bounds.iter().map(|(lo, hi)| hi - lo).collect();
++            heights.sort_by(f64::total_cmp);
++            let median_height = heights[heights.len() / 2];
++            let threshold = (median_height * 0.45).max(1.5);
++            let mut centers: Vec<f64> = bounds.iter().map(|(lo, hi)| (lo + hi) / 2.0).collect();
++            centers.sort_by(f64::total_cmp);
++            let mut clusters: Vec<Vec<f64>> = Vec::new();
++            let mut start = 0usize;
++            for i in 1..centers.len() {
++                if centers[i] - centers[i - 1] > threshold {
++                    clusters.push(centers[start..i].to_vec());
++                    start = i;
++                }
++            }
++            clusters.push(centers[start..].to_vec());
++            // Single-character or tiny clusters are isolated
++            // superscripts/subscripts: attach them to the closer neighbouring
++            // cluster so they do not block a line boundary.
++            while let Some(idx) = clusters.iter().position(|c| c.len() <= 2) {
++                if clusters.len() == 1 {
++                    break;
++                }
++                let left_gap = if idx > 0 {
++                    clusters[idx][0]
++                        - clusters[idx - 1]
++                            .last()
++                            .copied()
++                            .unwrap_or(f64::NEG_INFINITY)
++                } else {
++                    f64::INFINITY
++                };
++                let right_gap = if idx + 1 < clusters.len() {
++                    clusters[idx + 1][0] - clusters[idx].last().copied().unwrap_or(f64::INFINITY)
++                } else {
++                    f64::INFINITY
++                };
++                let current = clusters.remove(idx);
++                if left_gap <= right_gap {
++                    clusters[idx - 1].extend(current);
++                } else {
++                    clusters[idx].splice(0..0, current);
++                }
++            }
++            for pair in clusters.windows(2) {
++                if let (Some(left_end), Some(right_start)) = (pair[0].last(), pair[1].first()) {
++                    separators.push((left_end + right_start) / 2.0);
++                }
++            }
++            separators.sort_by(|a, b| b.total_cmp(a));
++            separators.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
++        }
+         let mut lists = vec![vec![]; separators.len() + 1];
+         for (ch, b) in cs.into_iter().zip(bounds) {
+             let center = (b.0 + b.1) / 2.;
+@@ -262,8 +318,19 @@ impl WorkingParagraph {
+             lists[slot].push(ch);
+         }
+         let mut existing = std::mem::take(&mut self.lines);
+-        for cs in lists {
++        for mut cs in lists {
+             if !cs.is_empty() {
++                let vertical = cs.first().is_some_and(|c| *c.vertical());
++                let has_rtl = cs.iter().any(is_rtl_character);
++                if !vertical && !has_rtl {
++                    let mut with_x = Vec::with_capacity(cs.len());
++                    for ch in cs {
++                        let x = char_visual(&ch)?.x;
++                        with_x.push((x, ch));
++                    }
++                    with_x.sort_by(|a, b| a.0.total_cmp(&b.0));
++                    cs = with_x.into_iter().map(|(_, ch)| ch).collect();
++                }
+                 let b = union_boxes(
+                     &cs.iter().map(char_visual).collect::<Result<Vec<_>, _>>()?,
+                 )?;
+@@ -305,6 +372,18 @@ impl WorkingParagraph {
+     }
+ }
+ 
++fn is_rtl_character(c: &ParagraphFinderCharacter) -> bool {
++    c.char_unicode_cow()
++        .as_deref()
++        .and_then(|s| s.chars().next())
++        .is_some_and(|ch| {
++            let cp = ch as u32;
++            (0x0590..=0x08FF).contains(&cp)
++                || (0xFB1D..=0xFDFF).contains(&cp)
++                || (0xFE70..=0xFEFF).contains(&cp)
++        })
++}
++
+ fn dummy(source: &ParagraphFinderCharacter, b: BoundingBox) -> ParagraphFinderCharacter {
+     ParagraphFinderCharacter::new(
+         *source.style(),
+@@ -365,17 +444,32 @@ pub fn add_spaces_to_lines(lines: &mut [ParagraphFinderLine]) -> Result<(), Stag
+         let (Some(last), Some(next)) = (last, next) else {
+             continue;
+         };
++        let last_text = last.char_unicode_cow();
++        let next_text = next.char_unicode_cow();
++        let last_is_space = last_text
++            .as_deref()
++            .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace));
++        let next_is_space = next_text
++            .as_deref()
++            .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace));
++        if last_is_space || next_is_space {
++            continue;
++        }
+         let a = *last.bounding_box();
+         let b = *next.bounding_box();
+         let d = b.x - a.x2;
+-        if d > 1. {
++        let is_hyphen = last_text
++            .as_deref()
++            .is_some_and(|s| s == "-" || s == "\u{2010}" || s == "\u{2011}");
++        if d > 1. || !is_hyphen {
+             let x = a.x2;
++            let width = if d > 1. { d } else { (a.y2 - a.y).abs().max(1.) * 0.25 };
+             lines[idx].characters_mut().push(dummy(
+                 &last,
+                 BoundingBox {
+                     x,
+                     y: a.y,
+-                    x2: x + d,
++                    x2: x + width,
+                     y2: a.y2,
+                 },
+             ));
+@@ -650,8 +744,8 @@ fn process_page(
+         p.split_lines()?;
+     }
+     for p in &mut paras {
+-        add_spaces_to_lines(&mut p.lines)?;
+         p.spacing()?;
++        add_spaces_to_lines(&mut p.lines)?;
+         p.update(false)?;
+     }
+ 
 diff --git a/rust/pipeline_stages/src/stages/styles_and_formulas.rs b/rust/pipeline_stages/src/stages/styles_and_formulas.rs
-index 75661ff..a4d6fe1 100644
+index 75661ff..06d3524 100644
 --- a/rust/pipeline_stages/src/stages/styles_and_formulas.rs
 +++ b/rust/pipeline_stages/src/stages/styles_and_formulas.rs
-@@ -783,10 +783,17 @@ fn update_all(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
+@@ -19,7 +19,7 @@ use babeldoc_ir::{
+     graphic_states_equivalent,
+ };
+ use log::debug;
+-use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+ use std::sync::LazyLock;
+ 
+ const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.styles_and_formulas";
+@@ -41,6 +41,129 @@ fn char_unicode_for_formula(c: &ParagraphFinderCharacter) -> Option<String> {
+     c.char_unicode_cow().map(|s| s.into_owned())
+ }
+ 
++fn font_family(name: &str) -> String {
++    let suffix = name.rsplit('+').next().unwrap_or(name);
++    let family = suffix.split(',').next().unwrap_or(suffix);
++    let family = family.split('-').next().unwrap_or(family);
++    family.trim().to_ascii_lowercase()
++}
++
++fn compute_inline_math_font_ids(
++    page: &ParagraphFinderIrPage,
++    fonts: &FontPool,
++    paragraphs: &[LocalParagraph],
++) -> BTreeSet<String> {
++    let styles = page.styles();
++    let mut family_by_key: HashMap<&str, String> = HashMap::new();
++    let mut ambiguous_keys: HashSet<&str> = HashSet::new();
++    for font in fonts.iter() {
++        let key = font.source_key.as_str();
++        let family = font_family(&font.name);
++        match family_by_key.get(key) {
++            Some(existing) if *existing != family => {
++                ambiguous_keys.insert(key);
++            }
++            None => {
++                family_by_key.insert(key, family);
++            }
++            _ => {}
++        }
++    }
++    let mut counts: HashMap<String, usize> = HashMap::new();
++    let mut paragraph_dominant: HashSet<String> = HashSet::new();
++    for p in paragraphs {
++        let mut para_counts: HashMap<String, usize> = HashMap::new();
++        for comp in &p.compositions {
++            if let LocalComposition::Line { characters, .. } = comp {
++                for c in characters {
++                    let style = styles.get(*c.style());
++                    let Some(key) = style.font_key.as_deref() else {
++                        continue;
++                    };
++                    if ambiguous_keys.contains(key) {
++                        continue;
++                    }
++                    if let Some(family) = family_by_key.get(key) {
++                        *counts.entry(family.clone()).or_insert(0) += 1;
++                        *para_counts.entry(family.clone()).or_insert(0) += 1;
++                    }
++                }
++            }
++        }
++        // Treat ties consistently, independent of HashMap iteration order.
++        if let Some(max) = para_counts.values().copied().max() {
++            paragraph_dominant.extend(
++                para_counts.into_iter().filter_map(|(family, n)| (n == max).then_some(family)),
++            );
++        }
++    }
++    let Some(&max_count) = counts.values().max() else {
++        return BTreeSet::new();
++    };
++    let mut ids = BTreeSet::new();
++    for font in fonts.iter() {
++        if ambiguous_keys.contains(font.source_key.as_str()) {
++            continue;
++        }
++        let family = font_family(&font.name);
++        if counts.get(&family) == Some(&max_count) || paragraph_dominant.contains(&family) {
++            continue;
++        }
++        let lower = font.name.to_ascii_lowercase();
++        let math_like = lower.contains("times")
++            || lower.contains("symbol")
++            || lower.contains("math")
++            || lower.contains("cambria")
++            || lower.contains("stix")
++            || lower.starts_with("cm")
++            || lower.contains("newcm")
++            || lower.contains("libertinus")
++            || lower.contains("xits")
++            || lower.contains("computer modern")
++            || lower.contains("latinmodern")
++            || lower.contains("lmroman");
++        if math_like {
++            ids.insert(font.source_key.clone());
++        }
++    }
++    ids
++}
++
++// The same Times/Cambria face can carry a quote and a variable in one
++// paragraph. Apply the extra font hint only to math-like runs, leaving the
++// explicit layout, character and configured font rules independent.
++fn inline_math_hints(
++    characters: &[ParagraphFinderCharacter],
++    styles: &StylePool,
++    ids: &BTreeSet<String>,
++) -> Vec<bool> {
++    let mut hints = Vec::with_capacity(characters.len());
++    let key = |c: &ParagraphFinderCharacter| styles.get(*c.style()).font_key.as_deref();
++    // k with subscript xn is not the three-letter word "kxn".
++    for run in characters.chunk_by(|a, b| {
++        key(a) == key(b) && styles.get(*a.style()).font_size == styles.get(*b.style()).font_size
++    }) {
++        let math = key(&run[0]).is_some_and(|id| ids.contains(id)) && {
++            let mut text = String::new();
++            for ch in run {
++                if let Some(s) = ch.char_unicode_cow() {
++                    text.push_str(&s);
++                }
++            }
++            let mut words = text.split(|ch: char| !ch.is_alphabetic());
++            let prose = words.any(|w| {
++                w.chars().count() >= 3
++                    && !matches!(w, "cos" | "sin" | "tan" | "cot" | "sec" | "csc"
++                        | "log" | "exp" | "lim" | "max" | "min" | "sup" | "inf"
++                        | "sinh" | "cosh" | "tanh" | "det" | "arg" | "mod")
++            });
++            !prose
++        };
++        hints.resize(hints.len() + run.len(), math);
++    }
++    hints
++}
++
+ fn push_unique_reason(reasons: &mut Vec<FormulaProtectionReason>, reason: FormulaProtectionReason) {
+     if !reasons.contains(&reason) {
+         reasons.push(reason);
+@@ -61,11 +184,15 @@ fn classify_characters_in_composition(
+     characters: &[ParagraphFinderCharacter],
+     styles: &StylePool,
+     formula_font_ids: &BTreeSet<String>,
++    inline_math_font_ids: Option<&BTreeSet<String>>,
+     first_is_bullet_so_far: bool,
+ ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
+     if characters.is_empty() {
+         return Ok((Vec::new(), first_is_bullet_so_far));
+     }
++    let inline_hints = inline_math_font_ids
++        .filter(|ids| !ids.is_empty())
++        .map(|ids| inline_math_hints(characters, styles, ids));
+     let mut first_is_bullet = first_is_bullet_so_far;
+     let mut in_formula_state = false;
+     let mut in_corner_mark_state = false;
+@@ -110,10 +237,10 @@ fn classify_characters_in_composition(
+         let visual = need(character.char_visual_bbox(), "visual_bbox.box")?;
+         let actual = *character.bounding_box();
+         let style = styles.get(*character.style());
+-        let font_formula = style
+-            .font_key
+-            .as_ref()
+-            .is_some_and(|id| formula_font_ids.contains(id));
++        let font_formula = style.font_key.as_ref().is_some_and(|id| {
++            formula_font_ids.contains(id)
++                || inline_hints.as_ref().is_some_and(|hints| hints[index])
++        });
+         let vertical_formula = *character.vertical();
+         let bbox_mismatch = actual.x > visual.x2
+             || actual.x2 < visual.x
+@@ -450,6 +577,7 @@ fn classify(
+         return Ok(());
+     }
+     let (page_ids, xs) = font_ids(page, fonts, config)?;
++    let inline_math_font_ids = compute_inline_math_font_ids(page, fonts, paragraphs);
+     for p in paragraphs {
+         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
+             continue;
+@@ -460,6 +588,20 @@ fn classify(
+             RenderScope::FormXobject { xobj_id } => xs.get(&xobj_id.0).unwrap_or(&page_ids),
+             RenderScope::PageMainStream => &page_ids,
+         };
++        let is_body_layout = match p.source.origin() {
++            ParagraphOrigin::DocumentText {
++                raw_layout_label, ..
++            } => matches!(
++                raw_layout_label.as_str(),
++                "plain text" | "text" | "paragraph" | "paragraph_hybrid" | "content"
++            ),
++            ParagraphOrigin::ContentFilterHint { .. } => false,
++        };
++        let inline_ids = if is_body_layout {
++            Some(&inline_math_font_ids)
++        } else {
++            None
++        };
+         let existing = std::mem::take(&mut p.compositions);
+         for (index, comp) in existing.into_iter().enumerate() {
+             let LocalComposition::Line {
+@@ -475,6 +617,7 @@ fn classify(
+                 &characters,
+                 page.styles(),
+                 ids,
++                inline_ids,
+                 first_bullet,
+             )?;
+             first_bullet = bullet;
+@@ -661,6 +804,270 @@ fn merge_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
+     Ok(())
+ }
+ 
++fn script_fragment_gap(orphan: &BoundingBox, parent: &BoundingBox) -> Option<f64> {
++    let ow = orphan.x2 - orphan.x;
++    let oh = orphan.y2 - orphan.y;
++    let pw = parent.x2 - parent.x;
++    let ph = parent.y2 - parent.y;
++    if ow <= 0.0 || oh <= 0.0 || pw <= 0.0 || ph <= 0.0 {
++        return None;
++    }
++    if oh > ph * 0.6 || ow > pw * 0.9 {
++        return None;
++    }
++    let orphan_area = ow * oh;
++    let parent_area = pw * ph;
++    if parent_area <= orphan_area * 1.5 {
++        return None;
++    }
++    let overlap = (orphan.x2.min(parent.x2) - orphan.x.max(parent.x)).max(0.0);
++    if overlap / ow < 0.8 {
++        return None;
++    }
++    let gap = if orphan.y >= parent.y2 {
++        orphan.y - parent.y2
++    } else if orphan.y2 <= parent.y {
++        parent.y - orphan.y2
++    } else {
++        return None;
++    };
++    if gap > 4.5 {
++        return None;
++    }
++    Some(gap)
++}
++
++// A raised run can be split out as a separate line even though it sits
++// immediately to the right of the base. Spaces after the base then span
++// the exponent's x range, so comparing the two full boxes misses the gap.
++fn raised_script_gap(script: &LocalFormula, base: &LocalFormula) -> Option<f64> {
++    let b = &base.bounding_box;
++    let s = &script.bounding_box;
++    if base.line_id == script.line_id || s.x < b.x || s.x2 > b.x2 || s.y < b.y {
++        return None;
++    }
++    let ink = |c: &&ParagraphFinderCharacter| {
++        !c.char_unicode_cow().is_some_and(|text| text.trim().is_empty())
++    };
++    let mut bases = base.characters.iter().filter(ink);
++    let anchor = bases.next()?;
++    if bases.next().is_some() {
++        return None;
++    }
++    let a = anchor.bounding_box();
++    let height = a.y2 - a.y;
++    let dx = s.x - a.x2;
++    if height <= 0. || dx < -0.1 * height || dx > 0.2 * height {
++        return None;
++    }
++    let mut raised = script.characters.iter().filter(ink).peekable();
++    raised.peek()?;
++    raised.all(|c| {
++        let r = c.bounding_box();
++        let rise = (r.y - a.y) / height;
++        (0.25..=0.8).contains(&rise) && r.y2 - r.y < 0.8 * height
++    }).then_some(dx.abs())
++}
++
++/// Scripts and limits (sum upper/lower bounds, stacked sub/superscripts) can
++/// end up as standalone formula fragments when their baseline differs from
++/// the main formula line.  Attach them to the adjacent taller formula so they
++/// are rendered and moved with it instead of becoming separate placeholders
++/// in reading order.
++fn merge_script_fragments(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
++    for p in paragraphs {
++        if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
++            continue;
++        }
++        loop {
++            let len = p.compositions.len();
++            let mut best: Option<(usize, usize, f64, f64)> = None;
++            for i in 0..len {
++                let LocalComposition::Formula(parent) = &p.compositions[i] else {
++                    continue;
++                };
++                let parent_area = (parent.bounding_box.x2 - parent.bounding_box.x)
++                    * (parent.bounding_box.y2 - parent.bounding_box.y);
++                for j in 0..len {
++                    if i == j {
++                        continue;
++                    }
++                    let LocalComposition::Formula(orphan) = &p.compositions[j] else {
++                        continue;
++                    };
++                    let Some(gap) = script_fragment_gap(&orphan.bounding_box, &parent.bounding_box)
++                        .or_else(|| raised_script_gap(orphan, parent))
++                    else {
++                        continue;
++                    };
++                    let better = match best {
++                        None => true,
++                        Some((_, _, best_gap, best_area)) => {
++                            gap < best_gap - 1e-6
++                                || ((gap - best_gap).abs() <= 1e-6 && parent_area > best_area)
++                        }
++                    };
++                    if better {
++                        best = Some((i, j, gap, parent_area));
++                    }
++                }
++            }
++            let Some((i, j, _, _)) = best else {
++                break;
++            };
++            let (LocalComposition::Formula(parent), LocalComposition::Formula(orphan)) =
++                (&p.compositions[i], &p.compositions[j])
++            else {
++                unreachable!();
++            };
++            let mut chars = parent.characters.clone();
++            let line_id = parent.line_id;
++            let mut reasons = parent.protection_reasons.clone();
++            if raised_script_gap(orphan, parent).is_some() {
++                // The raised run belongs before the base's trailing spaces.
++                // Keep summation limits and subscripts in source order.
++                let after_base = chars.iter().rposition(|c| {
++                    !c.char_unicode_cow().is_some_and(|text| text.trim().is_empty())
++                }).map_or(chars.len(), |i| i + 1);
++                chars.splice(after_base..after_base, orphan.characters.iter().cloned());
++            } else {
++                chars.extend(orphan.characters.iter().cloned());
++            }
++            extend_unique_reasons(&mut reasons, &orphan.protection_reasons);
++            let replacement = make_local_comp(chars, true, line_id, false, reasons)?;
++            p.compositions[i] = replacement;
++            p.compositions.remove(j);
++        }
++    }
++    Ok(())
++}
++
++fn is_punctuation_only_line(characters: &[ParagraphFinderCharacter]) -> bool {
++    if characters.is_empty() || characters.len() > 4 {
++        return false;
++    }
++    characters.iter().all(|c| match c.payload() {
++        ParagraphFinderCharacterPayload::SyntheticSpace { .. } => true,
++        ParagraphFinderCharacterPayload::SourceGlyph { .. } => {
++            char_unicode_for_formula(c).is_some_and(|text| {
++                !text.is_empty()
++                    && text
++                        .chars()
++                        .all(|ch| ch.is_whitespace() || matches!(ch, ',' | ';' | ':'))
++            })
++        }
++    })
++}
++
++fn y_overlap_ratio(a: &BoundingBox, b: &BoundingBox) -> f64 {
++    let inter = (a.y2.min(b.y2) - a.y.max(b.y)).max(0.0);
++    let min_h = (a.y2 - a.y).min(b.y2 - b.y);
++    if min_h <= 0.0 {
++        0.0
++    } else {
++        inter / min_h
++    }
++}
++
++fn merge_inline_formula_chains(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
++    for p in paragraphs {
++        if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
++            continue;
++        }
++        let mut i = 0;
++        while i < p.compositions.len() {
++            let LocalComposition::Formula(current) = &p.compositions[i] else {
++                i += 1;
++                continue;
++            };
++            let mut current_box = current.bounding_box;
++            let mut merged = false;
++            loop {
++                let next_idx = i + 1;
++                if next_idx >= p.compositions.len() {
++                    break;
++                }
++                let (next_formula_idx, prefix_chars, prefix_box) = match &p.compositions[next_idx] {
++                    LocalComposition::Formula(_) => (next_idx, Vec::new(), None),
++                    LocalComposition::Line {
++                        characters,
++                        bounding_box,
++                    } if is_punctuation_only_line(characters) => {
++                        let Some(LocalComposition::Formula(_)) = p.compositions.get(next_idx + 1)
++                        else {
++                            break;
++                        };
++                        (
++                            next_idx + 1,
++                            characters.clone(),
++                            Some(*bounding_box),
++                        )
++                    }
++                    _ => break,
++                };
++                let LocalComposition::Formula(next_f) = &p.compositions[next_formula_idx] else {
++                    break;
++                };
++                let next_box = next_f.bounding_box;
++                let gap = next_box.x - current_box.x2;
++                let max_gap = if prefix_box.is_some() { 4.0 } else { 2.0 };
++                if gap < -2.0 || gap > max_gap || y_overlap_ratio(&current_box, &next_box) < 0.6 {
++                    break;
++                }
++                if let Some(pb) = prefix_box {
++                    let pxc = (pb.x + pb.x2) / 2.0;
++                    let pyc = (pb.y + pb.y2) / 2.0;
++                    let limit = pb.x2 - pb.x;
++                    if limit > 8.0
++                        || pxc < current_box.x2 - 2.0
++                        || pxc > next_box.x + 2.0
++                        || pyc < current_box.y.min(next_box.y) - 2.0
++                        || pyc > current_box.y2.max(next_box.y2) + 2.0
++                    {
++                        break;
++                    }
++                }
++                let mut chars = Vec::new();
++                let line_id;
++                let mut reasons = Vec::new();
++                {
++                    let LocalComposition::Formula(cur) = &p.compositions[i] else {
++                        unreachable!();
++                    };
++                    line_id = cur.line_id;
++                    chars.extend(cur.characters.iter().cloned());
++                    extend_unique_reasons(&mut reasons, &cur.protection_reasons);
++                }
++                chars.extend(prefix_chars);
++                {
++                    let LocalComposition::Formula(next_f) = &p.compositions[next_formula_idx]
++                    else {
++                        unreachable!();
++                    };
++                    chars.extend(next_f.characters.iter().cloned());
++                    extend_unique_reasons(&mut reasons, &next_f.protection_reasons);
++                }
++                let replacement = make_local_comp(chars, true, line_id, false, reasons)?;
++                if let LocalComposition::Formula(f) = &replacement {
++                    current_box = f.bounding_box;
++                }
++                p.compositions[i] = replacement;
++                p.compositions.remove(next_formula_idx);
++                if prefix_box.is_some() {
++                    p.compositions.remove(next_idx);
++                }
++                merged = true;
++            }
++            if merged {
++                // re-check the same composition in case another piece can join
++                continue;
++            }
++            i += 1;
++        }
++    }
++    Ok(())
++}
++
+ fn is_cid_zero_or_synthetic(c: &ParagraphFinderCharacter) -> bool {
+     match c.payload() {
+         ParagraphFinderCharacterPayload::SourceGlyph { cid, .. } => *cid == 0,
+@@ -783,10 +1190,26 @@ fn update_all(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
      Ok(())
  }
  
@@ -182,6 +1738,15 @@ index 75661ff..a4d6fe1 100644
 +    let cx = (inner.x + inner.x2) / 2.0;
 +    let cy = (inner.y + inner.y2) / 2.0;
 +    cx >= outer.x && cx <= outer.x2 && cy >= outer.y && cy <= outer.y2
++}
++
++fn is_small_element_inside_formula(element: &BoundingBox, formula: &BoundingBox) -> bool {
++    let element_area = (element.x2 - element.x) * (element.y2 - element.y);
++    let formula_area = (formula.x2 - formula.x) * (formula.y2 - formula.y);
++    if element_area <= 0.0 || formula_area <= 0.0 || element_area > formula_area * 0.5 {
++        return false;
++    }
++    box_center_inside_box(element, &expanded_box(formula, 3.0))
 +}
 +
  fn assign_elements(
@@ -192,10 +1757,15 @@ index 75661ff..a4d6fe1 100644
  ) -> Result<(), StageError> {
      let mut formula_locs: Vec<(usize, usize, BoundingBox, RenderScope)> = Vec::new();
      for (p_idx, p) in paragraphs.iter().enumerate() {
-@@ -827,6 +834,26 @@ fn assign_elements(
+@@ -825,6 +1248,29 @@ fn assign_elements(
+                     candidates.push((j, 1, 0.5 + 0.4 * (1. - distance / 100.).max(0.)));
+                 } else if is_curve && let Some(score) = flat_curve_formula_score(&b, fb) {
                      candidates.push((j, 2, score));
-                 }
-             }
++                } else if !is_curve && is_small_element_inside_formula(&b, fb) {
++                    let distance = calculate_element_formula_distance(&b, fb);
++                    candidates.push((j, 1, 0.45 + 0.4 * (1. - distance / 50.).max(0.)));
++                }
++            }
 +            if let Some(protected_box) =
 +                protected_layout_boxes.iter().find(|pb| box_center_inside_box(&b, pb))
 +            {
@@ -214,12 +1784,17 @@ index 75661ff..a4d6fe1 100644
 +                }
 +                if let Some((j, _)) = nearest {
 +                    candidates.push((j, 0, 10.0));
-+                }
-+            }
+                 }
+             }
              candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
-             if let Some((j, _, _)) = candidates.first() {
-                 let entry = assignments.entry(*j).or_insert_with(|| {
-@@ -1254,7 +1281,18 @@ pub fn process(
+@@ -1249,12 +1695,25 @@ pub fn process(
+         classify(&pf_page, document.fonts(), config, &mut local_paras)?;
+         comma_formulas(&mut local_paras)?;
+         merge_formulas(&mut local_paras)?;
++        merge_script_fragments(&mut local_paras)?;
++        merge_inline_formula_chains(&mut local_paras)?;
+         if !config.skip_formula_offset_calculation {
+             offsets(&mut local_paras)?;
          }
          translatable(&mut local_paras)?;
          update_all(&mut local_paras)?;
@@ -239,3 +1814,891 @@ index 75661ff..a4d6fe1 100644
          if config.remove_non_formula_lines {
              remove_lines(pf_page.layouts(), &local_paras, &mut curves, config)?;
          }
+diff --git a/rust/pipeline_stages/src/stages/typesetting.rs b/rust/pipeline_stages/src/stages/typesetting.rs
+index ccabbc6..bfbea3d 100644
+--- a/rust/pipeline_stages/src/stages/typesetting.rs
++++ b/rust/pipeline_stages/src/stages/typesetting.rs
+@@ -993,6 +993,7 @@ pub(crate) fn font_flag(value: Option<bool>) -> bool {
+ 
+ #[derive(Default)]
+ struct FontTable {
++    anonymous_faces: HashSet<String>,
+     fonts: HashMap<(Option<u32>, String), SourceFontStyle>,
+     xobjects: HashSet<u32>,
+ }
+@@ -1040,6 +1041,9 @@ impl Typesetting {
+         let mut fonts = Vec::new();
+         for &fid in page.fonts() {
+             if let Some(f) = pool.try_get(fid) {
++                if f.name.split('+').any(|part| part.starts_with("AdvOT")) {
++                    out.anonymous_faces.insert(f.source_key.clone());
++                }
+                 fonts.push((f.source_key.clone(), read(f)));
+             }
+         }
+@@ -1069,6 +1073,7 @@ impl Typesetting {
+         styles: &StylePool,
+         fonts: &FontTable,
+         debug_info: bool,
++        title: bool,
+     ) -> Result<Vec<TypesettingUnit>, StageError> {
+         let style = styles.get(style_id);
+         let Some(font_key) = style.font_key.clone() else {
+@@ -1082,7 +1087,7 @@ impl Typesetting {
+             .is_none_or(|id| !fonts.xobjects.contains(&id))
+             .then(|| self.mapper.font_by_id(&font_key))
+             .flatten();
+-        let sf = if let Some(face) = asset {
++        let mut sf = if let Some(face) = asset {
+             let t = face.traits();
+             self.font_source_styles
+                 .get(&font_key)
+@@ -1106,6 +1111,10 @@ impl Typesetting {
+                 ))
+                 .ok_or_else(|| StageError::failed(format!("font id {font_key:?} not found")))?
+         };
++        // Publisher subsets with opaque names can omit the original weight.
++        if title && xobj_u32.is_none() && fonts.anonymous_faces.contains(&font_key) {
++            sf.bold = true;
++        }
+         let size = style.font_size.unwrap_or_default();
+         if size == 0. {
+             return Err(StageError::failed(
+@@ -1182,6 +1191,7 @@ impl Typesetting {
+                         styles,
+                         fonts,
+                         is_debug_overlay,
++                        matches!(p.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. } if raw_layout_label == "title"),
+                     )?);
+                 }
+                 AddDebugInformationParagraphContent::Formula { id } => {
+@@ -1195,6 +1205,64 @@ impl Typesetting {
+                 }
+             }
+         }
++        let mut i = 0;
++        while i + 1 < out.len() {
++            let next_is_punct = out[i + 1].formula.is_none()
++                && out[i + 1].try_get_unicode().is_some_and(|text| {
++                    text.chars().next().is_some_and(|ch| {
++                        matches!(
++                            ch,
++                            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '»' | '”'
++                        )
++                    })
++                });
++            if out[i].calc_is_space() && next_is_punct {
++                out.remove(i);
++            } else {
++                i += 1;
++            }
++        }
++        let trim_indices: Vec<usize> = out
++            .iter()
++            .enumerate()
++            .filter_map(|(i, unit)| {
++                if unit.formula.is_none() {
++                    return None;
++                }
++                let next_is_space_or_punct = match out.get(i + 1) {
++                    None => true,
++                    Some(next) => {
++                        next.calc_is_space()
++                            || next.try_get_unicode().is_some_and(|text| {
++                                text.chars().next().is_some_and(|ch| {
++                                    matches!(
++                                        ch,
++                                        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '»' | '”'
++                                    )
++                                })
++                            })
++                    }
++                };
++                next_is_space_or_punct.then_some(i)
++            })
++            .collect();
++        for idx in trim_indices {
++            if let Some(formula) = out[idx].formula.as_mut() {
++                let mut trimmed = false;
++                while formula.pdf_character.last().is_some_and(|c| {
++                    matches!(c.source, LocalCharSource::Synthetic { .. })
++                        || c.char_unicode
++                            .as_deref()
++                            .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace))
++                }) {
++                    formula.pdf_character.pop();
++                    trimmed = true;
++                }
++                if trimmed && !formula.pdf_character.is_empty() {
++                    update_formula_data(formula)?;
++                }
++            }
++        }
+         let fallback_source_content = match p.translation_outcome() {
+             ParagraphTranslationOutcome::Translated { .. } => p.source_content().clone(),
+             ParagraphTranslationOutcome::Passthrough { .. } => Vec::new(),
+@@ -1215,7 +1283,8 @@ impl Typesetting {
+         line_skip: f64,
+         first_line_indent: bool,
+         english: bool,
+-    ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
++        justify: bool,
++    ) -> Result<(Vec<TypesettingUnit>, bool, f64), StageError> {
+         let mut sizes = Vec::new();
+         for u in units.iter() {
+             if let Some(s) = u.font_size.filter(|x| *x != 0.0) {
+@@ -1256,6 +1325,7 @@ impl Typesetting {
+         let mut line_heights = sizes;
+         line_heights.clear();
+         let mut out: Vec<TypesettingUnit> = Vec::new();
++        let mut line: Vec<(usize, f64, f64)> = Vec::new();
+         let mut fit = true;
+         if first_line_indent {
+             x += space * 4.;
+@@ -1290,34 +1360,84 @@ impl Typesetting {
+                     x += space * 0.5;
+                 }
+             }
+-            let before = if english {
++            // Keep adjacent parts of a short math token (base, index,
++            // delimiters) on one line even when split into separate units.
++            let mut before = if english {
+                 width_before(&mut units[i..], scale)?
+             } else {
+                 0.
+             };
+-            babeldoc_ir::known_wrong!(
+-                id = "F4-wrap",
+-                stage = "Typesetting",
+-                summary = "Line-wrap guard checks `x + w + before > right`, double-counting the current unit width `w` already included in `width_before`",
+-                stage2_note = "Fix `x + before > right` wrap double-count in M4",
+-            );
++            if english && x > bx && !units[i].calc_is_space()
++                && (i == 0 || units[i - 1].calc_is_space())
++            {
++                let mut token = 0.;
++                let mut has_math = false;
++                for u in &mut units[i..] {
++                    if u.calc_is_space() || token > (right - bx) * 0.6 {
++                        break;
++                    }
++                    has_math |= u.formula.is_some();
++                    token += u.width()? * scale;
++                }
++                if has_math && token <= (right - bx) * 0.6 {
++                    before = before.max(token);
++                }
++            }
+             if !units[i].is_hung_punctuation()
+                 && (x + w > right
+-                    || (english && x + w + before > right)
++                    || (english && x + before > right)
+                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
+             {
++                // Only stretch wrapped lines. Reposition whole units from their
++                // source coordinates so formula glyphs and graphics move together.
++                if let Some(last) = line.iter().rposition(|&(j, _, _)| !units[j].calc_is_space()) {
++                    let extra = right - line[last].2;
++                    let gaps = line[..last].iter().filter(|&&(j, _, _)| units[j].calc_is_space()).count();
++                    if gaps >= 2 && extra > 0. && extra <= dominant * scale * 0.65 * gaps as f64 {
++                        let mut dx = 0.;
++                        let base = out.len() - line.len();
++                        for (k, &(j, start, _)) in line[..=last].iter().enumerate() {
++                            if dx > 0. {
++                                let debug = units[j].debug_info;
++                                out[base + k] = units[j].relocate(start + dx, y, scale, debug)?;
++                            }
++                            if units[j].calc_is_space() {
++                                dx += extra / gaps as f64;
++                            }
++                        }
++                    }
++                }
++                line.clear();
+                 x = bx;
+                 if line_heights.is_empty() {
+-                    return Ok((vec![], false));
++                    return Ok((vec![], false, y));
+                 }
+                 let maxh = line_heights
+                     .iter()
+                     .copied()
+                     .fold(f64::NEG_INFINITY, f64::max);
+                 let modeh = mode(&line_heights)?;
++                // Look ahead at the units that will start the next line so a
++                // tall inline formula expands the leading before it as well as
++                // after it instead of overflowing into the previous line.
++                let mut next_line_h = 0.0_f64;
++                let mut probe_x = bx;
++                let mut probe_j = i;
++                while probe_j < units.len() {
++                    let probe_w = units[probe_j].width()? * scale;
++                    if probe_j > i && probe_x + probe_w > right {
++                        break;
++                    }
++                    if !units[probe_j].is_space() {
++                        next_line_h = next_line_h.max(units[probe_j].height()? * scale);
++                    }
++                    probe_x += probe_w;
++                    probe_j += 1;
++                }
+                 y -= (dominant * scale * line_skip)
+                     .max(modeh * line_skip)
+-                    .max(maxh * 1.05);
++                    .max(maxh * 1.05)
++                    .max(next_line_h * 1.05);
+                 line_height = 0.;
+                 line_heights.clear();
+                 if y < by {
+@@ -1339,9 +1459,12 @@ impl Typesetting {
+             if !units[i].is_space() {
+                 line_heights.push(h);
+             }
++            if justify {
++                line.push((i, previous_x, x));
++            }
+             out.push(relocated);
+         }
+-        Ok((out, fit))
++        Ok((out, fit, y))
+     }
+ 
+     fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
+@@ -1358,6 +1481,16 @@ impl Typesetting {
+                 }
+             }
+         }
++        // A chart can be a single image with no ungrouped characters.
++        // Keep downward expansion out of large detected regions below the text.
++        if bottom {
++            for region in page.layouts() {
++                let r = region.bounding_box();
++                if r.y2 - r.y > 32. && r.x2 - r.x > 32. && r.y2 <= b.y {
++                    boxes.push(*r);
++                }
++            }
++        }
+         for l in page.debug_labels() {
+             let c = l.bounding_box();
+             if !same_box(c, b) {
+@@ -1409,11 +1542,27 @@ impl Typesetting {
+             return Ok((initial, Vec::new(), false));
+         };
+         let mut scale = initial;
+-        let skip = if self.is_cjk { 1.5 } else { 1.3 };
++        // Compact journal columns need tighter leading to retain type size.
++        // The per-line height checks still reserve space for tall formulas.
++        let skip = if self.is_cjk {
++            1.5
++        } else if b.x2 - b.x < (page.cropbox().x2 - page.cropbox().x) * 0.5
++            && page.paragraphs().get(exclude_para_idx).is_some_and(|p|
++                matches!(p.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. }
++                    if raw_layout_label == "plain text"))
++        {
++            1.18
++        } else {
++            1.3
++        };
+         let mut expand = 0;
++        let has_inline_formula = units.iter().any(|unit| unit.formula.is_some());
++        let justify = apply && !self.is_cjk && page.paragraphs().get(exclude_para_idx)
++            .is_some_and(|p| matches!(p.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. }
++                if matches!(raw_layout_label.as_str(), "plain text" | "paragraph" | "text")));
+         while scale >= 0.1 {
+-            if let Ok((placed, fit)) =
+-                self.layout(units, &b, scale, skip, first_line_indent, english)
++            if let Ok((placed, fit, _)) =
++                self.layout(units, &b, scale, skip, first_line_indent, english, justify)
+             {
+                 if fit {
+                     let mut failed = false;
+@@ -1460,6 +1609,15 @@ impl Typesetting {
+             if is_non_retryable {
+                 return Ok((scale, Vec::new(), false));
+             }
++            if has_inline_formula && expand == 0 {
++                let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
++                if y < b.y {
++                    b.y = y;
++                    *expanded_box = true;
++                    expand = 1;
++                    continue;
++                }
++            }
+             scale -= if scale > 0.6 { 0.05 } else { 0.1 };
+             if scale < 0.7 {
+                 let mut expanded = false;
+@@ -1536,6 +1694,20 @@ impl Typesetting {
+             return Ok(());
+         }
+ 
++        // A running masthead can span several independent background colors.
++        // Reflowing it as one line makes white lettering disappear on white.
++        let para = &page.paragraphs()[index];
++        if matches!(para.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. } if raw_layout_label == "abandon")
++            && para.bounding_box().is_some_and(|b| {
++                let crop = page.cropbox();
++                b.x2 - b.x > (crop.x2 - crop.x) * 0.7 && b.y > crop.y + (crop.y2 - crop.y) * 0.9
++            })
++            && !prepared.fallback_source_content.is_empty()
++        {
++            Self::restore_source_content(page, index, prepared);
++            page.paragraphs_mut()[index].set_typesetting_outcome(ParagraphTypesettingOutcome::PassthroughPreserved);
++            return Ok(());
++        }
+         let initial = page.paragraphs()[index].optimal_scale().unwrap_or(1.);
+         if !has_translated_unicode_unit(&prepared.units) {
+             Self::restore_source_content(page, index, prepared);
+@@ -1650,6 +1822,7 @@ impl Typesetting {
+             page.styles(),
+             fonts,
+             true,
++            false,
+         )?;
+         if units.is_empty() {
+             return Ok(());
+@@ -1675,6 +1848,162 @@ impl Typesetting {
+         Ok(())
+     }
+ 
++    fn reflow_formula_paragraphs(
++        &self,
++        pages: &mut [TypesettingIrPage],
++        prepared_pages: &mut [Vec<PreparedParagraphUnits>],
++    ) -> Result<(), StageError> {
++        for (page_idx, page) in pages.iter_mut().enumerate() {
++            let crop = *page.cropbox();
++            let mut indices: Vec<usize> = page
++                .paragraphs()
++                .iter()
++                .enumerate()
++                .filter_map(|(i, p)| p.bounding_box().map(|_| i))
++                .collect();
++            if indices.len() < 2 {
++                continue;
++            }
++            let boxes: Vec<BoundingBox> = indices
++                .iter()
++                .map(|&i| page.paragraphs()[i].bounding_box().expect("filtered boxes"))
++                .collect();
++            let mut single_column = true;
++            for a in 0..boxes.len() {
++                for b in a + 1..boxes.len() {
++                    let v_overlap = boxes[a].y2.min(boxes[b].y2) - boxes[a].y.max(boxes[b].y);
++                    let h_overlap = boxes[a].x2.min(boxes[b].x2) - boxes[a].x.max(boxes[b].x);
++                    if v_overlap > 0.0 && h_overlap <= 0.0 {
++                        single_column = false;
++                        break;
++                    }
++                }
++                if !single_column {
++                    break;
++                }
++            }
++            if !single_column
++                || !page.xobjects().is_empty()
++                || !page.curves().is_empty()
++                || !page.forms().is_empty()
++            {
++                continue;
++            }
++            let lowest_paragraph_bottom = boxes
++                .iter()
++                .map(|b| b.y)
++                .fold(f64::INFINITY, f64::min);
++            let has_ungrouped_below = page.ungrouped_characters().iter().any(|ch| {
++                let bb = ch.bounding_box();
++                (bb.y + bb.y2) / 2.0 < lowest_paragraph_bottom
++            });
++            if has_ungrouped_below {
++                continue;
++            }
++            let mut sort_keys: Vec<(usize, f64, f64)> = indices
++                .iter()
++                .map(|&i| {
++                    let b = page.paragraphs()[i].bounding_box().expect("filtered boxes");
++                    (i, b.y2, b.x)
++                })
++                .collect();
++            sort_keys.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
++            indices = sort_keys.into_iter().map(|(i, _, _)| i).collect();
++            let skip = if self.is_cjk { 1.5 } else { 1.3 };
++            // A passthrough paragraph replays absolute source coordinates. Do not
++            // move its box or reflow the stack above it across that fixed anchor.
++            // optimal_on_box can still use the free gap up to the next obstacle.
++            let movable_start = indices.iter().rposition(|&idx| {
++                matches!(
++                    page.paragraphs()[idx].translation_outcome(),
++                    ParagraphTranslationOutcome::Passthrough { .. }
++                ) || !has_translated_unicode_unit(&prepared_pages[page_idx][idx].units)
++            }).map_or(0, |pos| pos + 1);
++            let mut ungrouped = page.ungrouped_characters().clone();
++            let mut page_changed = false;
++            for (pos, &idx) in indices.iter().enumerate().skip(movable_start) {
++                let prepared = &mut prepared_pages[page_idx][idx];
++                if !prepared.units.iter().any(|u| u.formula.is_some()) {
++                    continue;
++                }
++                let Some(box0) = *page.paragraphs()[idx].bounding_box() else {
++                    continue;
++                };
++                let first_line_indent = *page.paragraphs()[idx].first_line_indent();
++                let Ok((placed, _, final_y)) = self.layout(
++                    &mut prepared.units,
++                    &box0,
++                    1.0,
++                    skip,
++                    first_line_indent,
++                    true,
++                    false,
++                ) else {
++                    continue;
++                };
++                // A line wider than the available measure can abort the trial
++                // before its last line. Its returned y is not a usable height.
++                if placed.is_empty() {
++                    continue;
++                }
++                let desired_bottom = final_y - 0.5;
++                let delta = desired_bottom - box0.y;
++                let below = indices.iter().skip(pos + 1).filter_map(|&later| {
++                    page.paragraphs()[later].bounding_box().as_ref().map(|b| b.y)
++                });
++                let loose = ungrouped.iter().filter_map(|ch| {
++                    let bb = ch.bounding_box();
++                    ((bb.y + bb.y2) / 2.0 < box0.y).then_some(bb.y)
++                });
++                // Commit the entire shift or leave this paragraph for normal
++                // fitting. Clamping only its own bottom can lose later text.
++                let floor = below.chain(loose).fold(box0.y, f64::min);
++                if delta.abs() < 0.25 || (delta < 0.0 && floor + delta < crop.y + 2.0) {
++                    continue;
++                }
++                if let Some(pb) = page.paragraphs_mut()[idx].bounding_box_mut() {
++                    pb.y = desired_bottom;
++                }
++                for &later in indices.iter().skip(pos + 1) {
++                    if let Some(pb) = page.paragraphs_mut()[later].bounding_box_mut() {
++                        pb.y += delta;
++                        pb.y2 += delta;
++                    }
++                }
++                let threshold = box0.y;
++                for ch in ungrouped.iter_mut() {
++                    let bb = ch.bounding_box();
++                    let center_y = (bb.y + bb.y2) / 2.0;
++                    if center_y < threshold {
++                        shift_typesetting_character_y(ch, delta);
++                    }
++                }
++                page_changed = true;
++            }
++            if page_changed {
++                let rebuilt = TypesettingIrPage::new(
++                    *page.page_number(),
++                    *page.page_object_id(),
++                    *page.cropbox(),
++                    *page.ocr_signals(),
++                    page.xobjects().clone(),
++                    page.fonts().clone(),
++                    page.styles().clone(),
++                    page.formulas().clone(),
++                    page.layouts().clone(),
++                    page.debug_rectangles().clone(),
++                    page.debug_labels().clone(),
++                    page.paragraphs().clone(),
++                    ungrouped,
++                    page.curves().clone(),
++                    page.forms().clone(),
++                );
++                *page = rebuilt;
++            }
++        }
++        Ok(())
++    }
++
+     fn preprocess(
+         &self,
+         pages: &mut [TypesettingIrPage],
+@@ -1769,6 +2098,7 @@ impl Typesetting {
+                         page.styles(),
+                         &fonts,
+                         true,
++                        false,
+                     )?;
+                     let count = units.len();
+                     let scale = if units.is_empty() {
+@@ -1831,6 +2161,9 @@ impl Typesetting {
+                 .expect("a non-empty weighted scale distribution has a mode");
+             for page in pages.iter_mut() {
+                 for p in page.paragraphs_mut() {
++                    if matches!(p.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. } if raw_layout_label == "title") {
++                        continue;
++                    }
+                     if let Some(scale) = *p.optimal_scale() {
+                         let clamped = clamp_scale_to_mode(scale, limit);
+                         if clamped.to_bits() != scale.to_bits() {
+@@ -2071,6 +2404,7 @@ impl Typesetting {
+             prepared_pages.push(page_prepared);
+         }
+ 
++        self.reflow_formula_paragraphs(&mut ts_pages, &mut prepared_pages)?;
+         let font_tables =
+             self.preprocess(&mut ts_pages, &mut prepared_pages, document.fonts(), ctx)?;
+         let total = ts_pages.len() as u64 * 2;
+@@ -2276,6 +2610,45 @@ fn clamp_scale_to_mode(scale: f64, limit: f64) -> f64 {
+     if scale > limit { limit } else { scale }
+ }
+ 
++fn shift_bounding_box_y(b: BoundingBox, dy: f64) -> BoundingBox {
++    BoundingBox {
++        x: b.x,
++        y: b.y + dy,
++        x2: b.x2,
++        y2: b.y2 + dy,
++    }
++}
++
++fn shift_typesetting_character_y(ch: &mut TypesettingCharacter, dy: f64) {
++    let shifted = shift_bounding_box_y(*ch.bounding_box(), dy);
++    ch.set_bounding_box(shifted);
++    let payload = ch.payload().clone();
++    let shifted_payload = match payload {
++        TypesettingCharacterPayload::SourceGlyph {
++            cid,
++            decode,
++            visual_bbox,
++            scope,
++            render_mode,
++            visibility,
++        } => TypesettingCharacterPayload::SourceGlyph {
++            cid,
++            decode,
++            visual_bbox: shift_bounding_box_y(visual_bbox, dy),
++            scope,
++            render_mode,
++            visibility,
++        },
++        TypesettingCharacterPayload::SyntheticSpace { visual_bbox } => {
++            TypesettingCharacterPayload::SyntheticSpace {
++                visual_bbox: shift_bounding_box_y(visual_bbox, dy),
++            }
++        }
++        other => other,
++    };
++    ch.set_payload(shifted_payload);
++}
++
+ fn width_before(units: &mut [TypesettingUnit], scale: f64) -> Result<f64, StageError> {
+     if units.is_empty() || units[0].can_break_line() {
+         return Ok(0.);
+diff --git a/rust/py_bridge/src/translation/ordinary.rs b/rust/py_bridge/src/translation/ordinary.rs
+index b902725..31450d6 100644
+--- a/rust/py_bridge/src/translation/ordinary.rs
++++ b/rust/py_bridge/src/translation/ordinary.rs
+@@ -601,6 +601,26 @@ pub(crate) fn sf_content_to_tr_content(
+         .collect()
+ }
+ 
++// A style boundary can be inside a file name or identifier. Only repair a
++// sentence after a formula when punctuation is followed by actual whitespace.
++fn sentence_after_formula(mut text: String) -> String {
++    let Some(rest) = text.trim_start().strip_prefix(['.', '!', '?', '…']) else {
++        return text;
++    };
++    let sentence = rest.trim_start();
++    if sentence.len() == rest.len() {
++        return text;
++    }
++    let word = sentence.split_whitespace().next().unwrap_or_default();
++    if word.chars().count() >= 3 && word.chars().all(char::is_lowercase) {
++        let start = text.len() - sentence.len();
++        if let Some(ch) = word.chars().next() {
++            text.replace_range(start..start + ch.len_utf8(), &ch.to_uppercase().to_string());
++        }
++    }
++    text
++}
++
+ pub(crate) fn build_translated_paragraph_content(
+     source_content: &[StylesAndFormulasParagraphContent],
+     paragraph_style: Option<StyleId>,
+@@ -609,9 +629,14 @@ pub(crate) fn build_translated_paragraph_content(
+     let mut compositions = Vec::with_capacity(parsed.len());
+     for part in parsed {
+         let composition = match part {
+-            stage::ParsedPart::Text(value) => TranslationParagraphContent::TranslatedText {
+-                value: TranslationStyledUnicodeText::new(paragraph_style, value),
+-            },
++            stage::ParsedPart::Text(mut value) => {
++                if matches!(compositions.last(), Some(TranslationParagraphContent::Formula { .. })) {
++                    value = sentence_after_formula(value);
++                }
++                TranslationParagraphContent::TranslatedText {
++                    value: TranslationStyledUnicodeText::new(paragraph_style, value),
++                }
++            }
+             stage::ParsedPart::Formula { composition_index } => {
+                 let Some(StylesAndFormulasParagraphContent::Formula { id }) =
+                     source_content.get(composition_index)
+@@ -1350,10 +1375,13 @@ pub fn process(
+     let supports_llm = translator
+         .call_method0("probe_il_translator")?
+         .extract::<bool>()?;
++    let supports_rich_text = translator
++        .call_method0("supports_rich_text")?
++        .extract::<bool>()?;
+     let disable_rich = config
+         .getattr("disable_rich_text_translate")?
+         .extract::<bool>()?;
+-    let allow_rich = supports_llm && !disable_rich;
++    let allow_rich = (supports_llm || supports_rich_text) && !disable_rich;
+     let mut regex = RegexService {
+         service: translator.clone(),
+     };
+diff --git a/babeldoc/assets/calibri_fonts.py b/babeldoc/assets/calibri_fonts.py
+new file mode 100644
+index 0000000..b6fcfe2
+--- /dev/null
++++ b/babeldoc/assets/calibri_fonts.py
+@@ -0,0 +1,240 @@
++"""Prefer Calibri-like fonts for sans-serif body text.
++
++Order of preference:
++1. System Calibri (Windows Fonts folder, Microsoft Office on macOS, common
++   Linux font dirs).  The font file is only used locally to render text; the
++   writer embeds a subset into the translated PDF.
++2. Carlito (SIL OFL, metric-compatible with Calibri), downloaded once into
++   the BabelDOC font cache and verified by SHA3.
++
++Returns None when neither is available, so callers fall back to bundled
++Noto fonts.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import logging
++import os
++from pathlib import Path
++
++from babeldoc.const import get_cache_file_path
++
++logger = logging.getLogger(__name__)
++
++CARLITO_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/carlito/{name}"
++CARLITO_FILES = {
++    "regular": (
++        "Carlito-Regular.ttf",
++        "e5e51a9fa8f631dd66bfa7838daaadfedfa473d2ed3932e0d20e821df2a8531b",
++    ),
++    "italic": (
++        "Carlito-Italic.ttf",
++        "cefbbe0aa06588fcd0947f999183ec3b5c7003fcf268b214c1bf6e4421316c36",
++    ),
++    "bold": (
++        "Carlito-Bold.ttf",
++        "83677ca1491a6ca5635b63c79796c69f9d23f0744269d9035452a68a89d06051",
++    ),
++    "bolditalic": (
++        "Carlito-BoldItalic.ttf",
++        "de75df0e8c2f5a96e65f304dd222ff66beebb55696a8a0aa4c1123424b1e1a07",
++    ),
++}
++CALIBRI_SYSTEM_FILES = {
++    "regular": "calibri.ttf",
++    "italic": "calibrii.ttf",
++    "bold": "calibrib.ttf",
++    "bolditalic": "calibriz.ttf",
++}
++
++
++def _file_sha3(path: Path) -> str:
++    digest = hashlib.sha3_256()
++    with path.open("rb") as handle:
++        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def _system_calibri_dirs() -> list[Path]:
++    dirs: list[Path] = []
++    if os.name == "nt":
++        windir = os.environ.get("WINDIR", r"C:\Windows")
++        dirs.append(Path(windir) / "Fonts")
++        local = os.environ.get("LOCALAPPDATA")
++        if local:
++            dirs.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
++    elif os.sys.platform == "darwin":
++        for app in ("Microsoft Word", "Microsoft Excel", "Microsoft PowerPoint"):
++            dirs.append(
++                Path(f"/Applications/{app}.app/Contents/Resources/DFonts")
++            )
++        dirs.extend(
++            [
++                Path("/Library/Fonts"),
++                Path.home() / "Library" / "Fonts",
++                Path("/System/Library/Fonts"),
++            ]
++        )
++    else:
++        dirs.extend(
++            [
++                Path.home() / ".fonts",
++                Path.home() / ".local" / "share" / "fonts",
++                Path("/usr/share/fonts"),
++                Path("/usr/local/share/fonts"),
++            ]
++        )
++    return [d for d in dirs if d.is_dir()]
++
++
++def _find_system_calibri() -> dict[str, Path] | None:
++    if os.environ.get("BABELDOC_DISABLE_SYSTEM_CALIBRI"):
++        return None
++    wanted = set(CALIBRI_SYSTEM_FILES.values())
++    found: dict[str, Path] = {}
++    for directory in _system_calibri_dirs():
++        try:
++            candidates = list(directory.iterdir())
++        except OSError:
++            continue
++        for path in candidates:
++            if not path.is_file():
++                continue
++            lower = path.name.lower()
++            if lower not in wanted:
++                continue
++            for style, name in CALIBRI_SYSTEM_FILES.items():
++                if lower == name and style not in found:
++                    found[style] = path
++        # On Linux font files are often nested in vendor subdirectories.
++        if len(found) < len(CALIBRI_SYSTEM_FILES) and os.sys.platform not in (
++            "win32",
++            "darwin",
++        ):
++            try:
++                for path in directory.rglob("*.ttf"):
++                    lower = path.name.lower()
++                    if lower in wanted:
++                        for style, name in CALIBRI_SYSTEM_FILES.items():
++                            if lower == name and style not in found:
++                                found[style] = path
++            except OSError:
++                pass
++        if len(found) == len(CALIBRI_SYSTEM_FILES):
++            break
++    if "regular" not in found:
++        return None
++    return found
++
++
++def _ensure_carlito() -> dict[str, Path] | None:
++    paths: dict[str, Path] = {}
++    for style, (name, expected) in CARLITO_FILES.items():
++        path = get_cache_file_path(name, "fonts")
++        if path.exists():
++            try:
++                if _file_sha3(path) == expected:
++                    paths[style] = path
++                    continue
++            except OSError:
++                pass
++        try:
++            import httpx
++
++            url = CARLITO_URL.format(name=name)
++            response = httpx.get(url, follow_redirects=True, timeout=30.0)
++            response.raise_for_status()
++            data = response.content
++            if hashlib.sha3_256(data).hexdigest() != expected:
++                logger.warning("Carlito checksum mismatch for %s", name)
++                return None
++            tmp = path.with_suffix(path.suffix + ".part")
++            tmp.write_bytes(data)
++            tmp.replace(path)
++            paths[style] = path
++        except Exception as exc:  # noqa: BLE001
++            logger.warning("Could not download Carlito font %s: %s", name, exc)
++            return None
++    if "regular" not in paths:
++        return None
++    return paths
++
++
++def resolve_calibri_like_fonts():
++    """Return (normal_ids, script_ids, paths, sha3) or None."""
++    if os.environ.get("BABELDOC_DISABLE_CALIBRI_FONTS"):
++        return None
++    system = _find_system_calibri()
++    if system is not None:
++        ids = {
++            "regular": "Calibri-Regular.ttf",
++            "italic": "Calibri-Italic.ttf",
++            "bold": "Calibri-Bold.ttf",
++            "bolditalic": "Calibri-BoldItalic.ttf",
++        }
++        paths_by_style = system
++    else:
++        carlito = _ensure_carlito()
++        if carlito is None:
++            return None
++        ids = {style: name for style, (name, _) in CARLITO_FILES.items()}
++        paths_by_style = carlito
++    return _family_assets(ids, paths_by_style, "system Calibri" if system else "Carlito")
++
++
++def resolve_times_fonts():
++    """Prefer a complete local Times New Roman family for serif source text."""
++    if os.environ.get("BABELDOC_DISABLE_TIMES_FONTS"):
++        return None
++    styles = {"regular": "", "bold": "bd", "italic": "i", "bolditalic": "bi"}
++    ids = {key: "SerifTimesNewRoman" + key.title() + ".ttf" for key in styles}
++    for directory in _system_calibri_dirs() + [Path("/System/Library/Fonts/Supplemental")]:
++        for names in (["times" + code for code in styles.values()],
++                      ["Times New Roman" + suffix for suffix in ("", " Bold", " Italic", " Bold Italic")]):
++            paths = {key: directory / (name + ".ttf") for key, name in zip(styles, names)}
++            if all(path.is_file() for path in paths.values()):
++                return _family_assets(ids, paths, "system Times New Roman")
++    return None
++
++
++def _family_assets(ids, paths_by_style, family_name):
++    paths: dict[str, str] = {}
++    sha3: dict[str, str] = {}
++    metadata: dict[str, dict] = {}
++    normal_ids: list[str] = []
++    script_ids: list[str] = []
++    try:
++        import pymupdf
++    except Exception:  # pragma: no cover
++        pymupdf = None
++    for style, font_id in ids.items():
++        path = paths_by_style.get(style)
++        if path is None:
++            continue
++        try:
++            digest = _file_sha3(path)
++        except OSError:
++            continue
++        paths[font_id] = str(path)
++        sha3[font_id] = digest
++        if pymupdf is not None:
++            try:
++                font = pymupdf.Font(fontfile=str(path))
++                metadata[font_id] = {
++                    "font_name": font.name,
++                    "ascent": round(font.ascender * 1000),
++                    "descent": round(font.descender * 1000),
++                    "encoding_length": 2,
++                }
++            except Exception:
++                pass
++        if style in ("italic", "bolditalic"):
++            script_ids.append(font_id)
++        else:
++            normal_ids.append(font_id)
++    if not normal_ids:
++        return None
++    logger.info("Using %s", family_name)
++    return normal_ids, script_ids, paths, sha3, metadata

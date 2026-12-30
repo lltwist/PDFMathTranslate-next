@@ -28,6 +28,7 @@ class GoogleTranslator(BaseTranslator):
     #   no SLA, may be rate-limited or changed by Google at any time.
     name = "google"
     lang_map = {"zh": "zh-CN", "zh-tw": "zh-TW"}
+    supports_rich_text_translate = True
 
     def __init__(
         self,
@@ -48,6 +49,18 @@ class GoogleTranslator(BaseTranslator):
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"  # noqa: E501
         }
+
+    def get_rich_text_left_placeholder(self, placeholder_id: int):
+        return (
+            f"<i-{placeholder_id}>",
+            f"<\\s*i\\s*-\\s*{placeholder_id}\\s*>",
+        )
+
+    def get_rich_text_right_placeholder(self, placeholder_id: int):
+        return (
+            f"</i-{placeholder_id}>",
+            f"<\\s*/\\s*i\\s*-\\s*{placeholder_id}\\s*>",
+        )
 
     @retry(
         retry=retry_if_exception_type(Exception),
